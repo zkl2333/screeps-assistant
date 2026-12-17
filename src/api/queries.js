@@ -652,6 +652,19 @@ function memoryStats(value, {limit = 15} = {}) {
   return {totalBytes, limitBytes: MEMORY_LIMIT_BYTES, usagePct, keys};
 }
 
+/** 将 overview.stats.creepsLost（{total, series:[{ticks:[s,e], value}]} 或直接数组）规范化为损失格数组。 */
+function normalizeOverviewLossCells(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.series)) {
+    return raw.series.map(item => ({
+      creepsLost: item?.value ?? 0,
+      tickStart: Array.isArray(item?.ticks) ? item.ticks[0] : item?.tickStart,
+      tickEnd: Array.isArray(item?.ticks) ? item.ticks[1] : item?.tickEnd,
+    }));
+  }
+  return [];
+}
+
 /** 从回放变化记录与房间统计中提取关键事故事件并按 tick 排序。 */
 function buildIncidentTimeline({room, shard, fromTick, toTick, records = [], overviewStats = []}) {
   const events = [];
@@ -674,7 +687,7 @@ function buildIncidentTimeline({room, shard, fromTick, toTick, records = [], ove
       }
     }
   }
-  for (const cell of overviewStats) {
+  for (const cell of normalizeOverviewLossCells(overviewStats)) {
     if ((cell.creepsLost || 0) > 0 && (cell.tickEnd == null || cell.tickEnd >= fromTick) && (cell.tickStart == null || cell.tickStart <= toTick)) {
       events.push({tick: cell.tickStart ?? fromTick, kind: 'overview_loss', creepsLost: cell.creepsLost, tickStart: cell.tickStart, tickEnd: cell.tickEnd});
     }

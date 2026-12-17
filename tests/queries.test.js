@@ -702,6 +702,30 @@ const {applyOutputOptions} = require('../src/cli/output');
         '110:removed',
         '111:tombstone',
       ]);
+
+      // 兼容真实 getRoomStats 返回的 {total, series:[{ticks:[start,end], value}]} 对象形态
+      const tlFromSeriesObj = queries.buildIncidentTimeline({
+        room: 'W19N28',
+        shard: 'shardSeason',
+        fromTick: 392200,
+        toTick: 392250,
+        records: [],
+        overviewStats: {
+          total: 2,
+          series: [
+            {ticks: [392075, 392188], value: 1},
+            {ticks: [392189, 392303], value: 2},
+          ],
+        },
+      });
+      assert.equal(tlFromSeriesObj.eventCount, 1);
+      assert.deepEqual(tlFromSeriesObj.timeline[0], {
+        tick: 392189,
+        kind: 'overview_loss',
+        creepsLost: 2,
+        tickStart: 392189,
+        tickEnd: 392303,
+      });
     }
 
     // memoryStats：按字节降序统计一级/二级占用
