@@ -266,6 +266,24 @@ assert.equal(facilityRoom.controller.safeMode, 2000);
     {method: 'GET', url: 'https://screeps.com/room-history/shardSeason/E1N1/100.json'},
   ]);
 
+  // 边界：当官方 season 客户端的 api.server.url 缺省时，仍应显式回落到 https://screeps.com 而不抛 TypeError。
+  const fallbackReqCalls = [];
+  const noUrlSeasonApi = {
+    isSeasonServer: true,
+    isOfficialServer: true,
+    server: {},
+    history: originalSeasonHistory,
+    req: async (method, url) => {
+      fallbackReqCalls.push({method, url});
+      return {ok: 1, base: 392200, ticks: {}};
+    },
+  };
+  patchSeasonHistory(noUrlSeasonApi);
+  await noUrlSeasonApi.history('W19N28', 392200, 'shardSeason');
+  assert.deepEqual(fallbackReqCalls, [
+    {method: 'GET', url: 'https://screeps.com/room-history/shardSeason/W19N28/392200.json'},
+  ]);
+
   for (const untouched of [
     {isSeasonServer: false, isOfficialServer: true, server: {url: 'https://screeps.com/'}, history: originalSeasonHistory},
     {isSeasonServer: false, isOfficialServer: true, server: {url: 'https://screeps.com/ptr/'}, history: originalSeasonHistory},

@@ -149,7 +149,7 @@ function resolveServerConfig(target, account, file = CONFIG_FILE) {
  */
 function patchSeasonHistory(api) {
   if (!api?.isSeasonServer || !api?.isOfficialServer) return api;
-  const origin = new URL(api.server?.url || TARGETS.season.url).origin;
+  const origin = new URL(api.server?.url || 'https://screeps.com').origin;
   api.history = (room, base, shard = 'shardSeason') => api.req(
     'GET',
     `${origin}/room-history/${shard || 'shardSeason'}/${room}/${base}.json`,
