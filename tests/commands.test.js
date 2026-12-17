@@ -61,4 +61,13 @@ assert.deepEqual(parseArgs(['messages']), {_: [], command: 'messages'});
 assert.equal(COMMAND_BY_NAME.messages.params.respondent.positional, true);
 assert.notEqual(COMMAND_BY_NAME.messages.params.respondent.required, true);
 
+// history/incident 的 --source 与新增 server-status 命令在命令表统一声明。
+assert.deepEqual(COMMAND_BY_NAME.history.params.source.enum, ['auto', 'official', 'archive']);
+assert.deepEqual(COMMAND_BY_NAME.incident.params.source.enum, ['auto', 'official', 'archive']);
+assert.ok(COMMAND_BY_NAME['server-status']);
+assert.equal(COMMAND_BY_NAME['server-status'].params.shard.type, 'string');
+assert.deepEqual(COMMAND_BY_NAME['server-status'].params.range.enum, ['24h', '7d', '30d']);
+assert.doesNotThrow(() => commandArgs(['server-status', '--shard', 'shard2', '--range', '24h']));
+assert.match(helpText(), /server-status\s+/);
+
 console.log('命令表测试通过');

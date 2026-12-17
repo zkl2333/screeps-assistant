@@ -141,9 +141,26 @@ function resolveServerConfig(target, account, file = CONFIG_FILE) {
   return {server: manager.normalizeServerConfig(merged), app: {name: config.app}};
 }
 
+/**
+ * 修正赛季服官方 room-history 路径：
+ * 官方将赛季服回放挂在根路径 `/room-history/shardSeason/{room}/{base}.json`，
+ * 而 screeps-api 的 baseURL 带 `/season/` 前缀会请求到 `/season/room-history/...`（404）。
+ * 仅对官方 season 客户端改写为绝对根路径，保留鉴权与 429 重试，不影响 main / ptr / pserver。
+ */
+function patchSeasonHistory(api) {
+  if (!api?.isSeasonServer || !api?.isOfficialServer) return api;
+  const origin = new URL(api.server?.url || TARGETS.season.url).origin;
+  api.history = (room, base, shard = 'shardSeason') => api.req(
+    'GET',
+    `${origin}/room-history/${shard || 'shardSeason'}/${room}/${base}.json`,
+  );
+  return api;
+}
+
 async function openClient(target = 'main', account) {
   const config = resolveServerConfig(target, account);
   const api = new ScreepsHttpClient(config);
+  patchSeasonHistory(api);
   // 私服账密配置：构造函数不会自动登录，显式走一遍 signin 换取会话 token。
   if (!config.server.token && config.server.email && config.server.password) {
     await api.auth(new Error(`无法登录 ${config.server.url}，请检查 email/password 配置`));
@@ -402,4 +419,4 @@ async function readSummary(options = {}) {
   return {target, server: config.server, app: config.app, shard, codeBranch, account: accountSummary(account), gameTime: time?.time, rooms: rooms?.shards?.[shard] || [], shardInfo: shards?.shards?.find(item => item.name === shard) || null, codeModules: Object.keys(code?.modules || {})};
 }
 
-module.exports = {TARGETS, accountSummary, context, gclProgress, objectSummary, openClient, readSummary, resolveServerConfig, resolveShards, resolveTarget, targetConfig};
+module.exports = {TARGETS, accountSummary, context, gclProgress, objectSummary, openClient, patchSeasonHistory, readSummary, resolveServerConfig, resolveShards, resolveTarget, targetConfig};

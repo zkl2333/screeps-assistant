@@ -78,23 +78,25 @@ const COMMAND_TABLE = [
   },
   {
     name: 'history',
-    description: '官方房间回放（任意房间可查，不需要视野，约 19 天内）：只给 tick 还原那一刻的房间现场；再给 to 列出 (tick, to] 内每个对象的变化（最多 1000 tick）。',
+    description: '官方房间回放（任意房间可查，不需要视野，约 19 天内；shardSeason 官服 404 时默认回退 defaul.to/s12 归档）：只给 tick 还原那一刻的房间现场；再给 to 列出 (tick, to] 内每个对象的变化（最多 1000 tick）。',
     params: {
       room: ROOM,
       tick: {type: 'integer', min: 0, mcpRequired: true, description: '要还原的 tick（处理完该 tick 后的现场）'},
       to: {type: 'integer', min: 0, description: '变化记录的结束 tick，必须大于 tick'},
       changed: {type: 'string', description: '只保留 changes 里含指定键的记录并裁剪 changes（逗号分隔，例如 hits,store），需配合 to 使用'},
       bestEffort: {type: 'boolean', description: '容错模式：自动截断未落盘的最新块并跳过缺失 404 块'},
+      source: {type: 'string', enum: ['auto', 'official', 'archive'], description: '回放数据源：auto（默认，shardSeason 官服 404 时自动回退归档）、official（仅官服）、archive（仅 defaul.to/s12 归档，仅支持 shardSeason）'},
     },
     run: options => queries.getRoomHistory(options),
   },
   {
     name: 'incident',
-    description: '战后/异常时间线拼接：自动聚合 history 关键掉血/摧毁/墓碑事件与 overview 损失格，按 tick 排序。',
+    description: '战后/异常时间线拼接：自动聚合 history 关键掉血/摧毁/墓碑事件与 overview 损失格，按 tick 排序（shardSeason 支持 defaul.to/s12 归档回退）。',
     params: {
       room: ROOM,
       tick: {type: 'integer', min: 0, mcpRequired: true, description: '起始 tick'},
       to: {type: 'integer', min: 0, description: '结束 tick（省略时默认 tick + 100，最多相隔 1000）'},
+      source: {type: 'string', enum: ['auto', 'official', 'archive'], description: '回放数据源：auto（默认，shardSeason 官服 404 时自动回退归档）、official（仅官服）、archive（仅 defaul.to/s12 归档，仅支持 shardSeason）'},
     },
     run: options => queries.getIncident(options),
   },
@@ -268,6 +270,15 @@ const COMMAND_TABLE = [
       ping: {type: 'boolean', description: '联网检查 /api/version、鉴权与 tick 是否推进'},
     },
     run: options => queries.getStatus(options),
+  },
+  {
+    name: 'server-status',
+    description: '查询全服 Shard 实时 mspt 耗时、tick、停顿/慢标记及官方 API 探针状态（消费 screeps.defaul.to/status，免鉴权）；支持 --shard 过滤与 --range 拉取区间统计。',
+    params: {
+      shard: {type: 'string', description: '按 Shard 名过滤，多个用逗号分隔，例如 shard2,shardSeason'},
+      range: {type: 'string', enum: ['24h', '7d', '30d'], description: '可选时间窗口，拉取历史 mspt 分布统计与事故记录：24h、7d 或 30d'},
+    },
+    run: options => queries.getServerStatus(options),
   },
 ];
 

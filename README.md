@@ -105,10 +105,13 @@ node bin/screeps-assistant.js overview W1N1 --interval 180 --stat creepsLost --t
 node bin/screeps-assistant.js overview W1N1 --pick stats --fields total --compact --target main --shard shard2
 node bin/screeps-assistant.js overview W1N1 --tick 77950310 --target main --shard shard2
 
-# 房间回放与事故时间线（官方 room-history，任意房间可查）
+# 房间回放与事故时间线（官方 room-history，任意房间可查；shardSeason 支持 defaul.to/s12 归档回退）
 node bin/screeps-assistant.js history W1N1 --tick 77949750 --filter type=creep --fields name,username,x,y,hits --target main --shard shard2
 node bin/screeps-assistant.js history W1N1 --tick 77949750 --to 77949950 --changed hits,store --best-effort --target main --shard shard2
+node bin/screeps-assistant.js history W19N28 --tick 22250 --target season                         # 官服过期 404 时自动回退 defaul.to/s12 归档
+node bin/screeps-assistant.js history W19N28 --tick 22250 --source archive --target season        # 仅查归档源（仅 shardSeason）
 node bin/screeps-assistant.js incident W1N1 --tick 77949750 --to 77949950 --target main --shard shard2
+node bin/screeps-assistant.js incident W19N28 --tick 392200 --to 392250 --target season
 
 # 日志（订阅 console 事件流，只听不发表达式）、无侵入 CPU 采样与实时事件订阅唤醒（watch）
 node bin/screeps-assistant.js logs --errors --duration 120 --target main --shard shard2
@@ -132,6 +135,8 @@ node bin/screeps-assistant.js nukes --all-shards --target main
 node bin/screeps-assistant.js player <用户名> --target main
 node bin/screeps-assistant.js shards --cpu --target main
 node bin/screeps-assistant.js status --ping --target pserver
+node bin/screeps-assistant.js server-status                                                       # 全服 Shard mspt / 探针实时监控（免鉴权）
+node bin/screeps-assistant.js server-status --shard shard2,shardSeason --range 24h                # 指定 Shard 与 24h/7d/30d 区间统计
 node bin/screeps-assistant.js messages --target main
 
 # 某段对话的完整往来（用户名或用户 id 都行；纯读，不会标记已读）
@@ -169,6 +174,7 @@ node bin/screeps-assistant.js map --target season --around W1N1 --radius 3 --sum
 - **tick 的含义**：回放里的 tick N 是引擎处理完第 N 个 tick 之后的房间现场，也就是 bot 在 `Game.time = N+1` 时看到的状态；bot 在 `Game.time = N` 发出的意图，结果就在 tick N 里。本 tick 新生成的对象（刚孵出的 creep、墓碑）要晚一帧才出现，死掉的 creep 在 tick N 就已经不在了。例如墓碑的 `deathTime` 是 77954062，它在 tick 77954063 才出现，那只 creep 在 tick 77954062 就已消失。
 - 官方每 100 tick 存一块（块起点是 100 的整数倍，块里第一帧是完整快照，之后是逐 tick 差异）。只给 `--tick` 时只请求它所在的那一块；给了 `--to` 就按顺序请求涉及的每一块（1000 tick 最多 11 块，实测 9 块约 8 秒），块边界那一格用上一块的最后一帧和下一块的快照比出差异。
 - 取不到时官方返回 404，响应里分不出原因，工具会再读一次当前 tick 帮忙判断：① 这一块还没写完（正在进行的这一块查不到，最新只能查到当前 tick 向下取整到 100 再减 1）；② 过了保留期（正式服实测约 19 天，约 30 万 tick）；③ 房间那时不活跃，官方不记录。偶尔还会遇到块里前面全是 `null`、只记录了末尾一两帧（报“回放块缺少起始帧”，并写明这一块从哪个 tick 才开始有记录），或整块缺失（同上面的 404）；块里记录到中途就断的，报错会写明记录到哪个 tick。
+- **赛季服（`shardSeason`）路径与归档回退**：官方将赛季服回放直接挂在根路径 `/room-history/shardSeason/...`（不带 `/season` 前缀），`season` 目标已自动修正。当目标 Shard 为 `shardSeason` 且官服返回 404（过期或偶发缺块）时，`--source auto`（默认）会自动回退至 `https://screeps.defaul.to/s12` 免鉴权归档；可用 `--source official` 强制只查官服或 `--source archive` 直查归档（仅 `shardSeason` 可用；正式服 `shard0~shard3`、`shardX` 永不访问归档）。`history` 命中归档时会在 stderr 提示归档块范围并在返回数组上附带非枚举属性 `source`/`sources`，`incident` 会在结果对象中返回 `source`（`official` / `archive` / `mixed`）与 `sources`。
 - 回放里的 `user` 只是 user id，工具用 `userFindById` 反查出 `username`（只取用户名；`Invader`、`Source Keeper` 内置），查不到的对象没有 `username` 字段。
 
 `map` 命令说明：
@@ -324,7 +330,7 @@ node /path/to/screeps-assistant/src/mcp/server.mjs
 
 `.screeps.yml` 按仓库位置读取，不依赖启动目录。MCP 工具直接调用 API，不经过 shell，也不启动 CLI 子进程。
 
-**工具名就是 `screeps_<CLI 命令名>`**：命令表 [`src/commands.js`](src/commands.js) 里的每个只读查询命令都自动注册为同名 MCP 工具（共 24 个：`screeps_summary`、`screeps_account`、`screeps_rooms`、`screeps_room`、`screeps_stock`、`screeps_overview`、`screeps_history`、`screeps_incident`、`screeps_cpu`、`screeps_logs`、`screeps_watch`、`screeps_memory`、`screeps_segment`、`screeps_code`、`screeps_market`、`screeps_pvp`、`screeps_nukes`、`screeps_money`、`screeps_player`、`screeps_messages`、`screeps_shards`、`screeps_world`、`screeps_map`、`screeps_status`），外加 3 个可改游戏状态的工具：`screeps_console`、`screeps_tools`、`screeps_inbox`。查询命令的名字和参数都来自同一张命令表，CLI 和 MCP 不会各写一份。
+**工具名就是 `screeps_<CLI 命令名>`**：命令表 [`src/commands.js`](src/commands.js) 里的每个只读查询命令都自动注册为同名 MCP 工具（共 25 个：`screeps_summary`、`screeps_account`、`screeps_rooms`、`screeps_room`、`screeps_stock`、`screeps_overview`、`screeps_history`、`screeps_incident`、`screeps_cpu`、`screeps_logs`、`screeps_watch`、`screeps_memory`、`screeps_segment`、`screeps_code`、`screeps_market`、`screeps_pvp`、`screeps_nukes`、`screeps_money`、`screeps_player`、`screeps_messages`、`screeps_shards`、`screeps_world`、`screeps_map`、`screeps_status`、`screeps_server-status`），外加 3 个可改游戏状态的工具：`screeps_console`、`screeps_tools`、`screeps_inbox`。查询命令的名字和参数都来自同一张命令表，CLI 和 MCP 不会各写一份。
 
 参数名是 CLI flag 的 camelCase 形式：`--all-shards` → `allShards`、`--best-effort` → `bestEffort`、`--check-initial` → `checkInitial`、`--summary-only` → `summaryOnly`。`--objects` 这类切换形态的 flag 也照搬成布尔参数（`screeps_room` 加 `objects: true`）。四个输出选项在查询工具与 `screeps_console` 上通用：`pick`、`filter`、`fields`、`limit`，用来把大结果压到返回上限以内。
 

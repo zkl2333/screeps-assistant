@@ -76,6 +76,12 @@ const {COMMAND_TABLE} = require('../src/commands');
     assert.deepEqual(byName.screeps_memory.inputSchema.required, ['path']);
     assert.deepEqual(byName.screeps_history.inputSchema.required, ['tick']);
     assert.match(byName.screeps_room.inputSchema.properties.room.pattern, /\^\[EW\]/);
+    // 枚举参数同步到 MCP schema（history/incident source、server-status range）。
+    assert.deepEqual(byName.screeps_history.inputSchema.properties.source.enum, ['auto', 'official', 'archive']);
+    assert.deepEqual(byName.screeps_incident.inputSchema.properties.source.enum, ['auto', 'official', 'archive']);
+    assert.ok(byName['screeps_server-status']);
+    assert.deepEqual(byName['screeps_server-status'].inputSchema.properties.range.enum, ['24h', '7d', '30d']);
+    assert.equal(byName['screeps_server-status'].annotations?.readOnlyHint, true);
   } finally {
     child.kill();
   }

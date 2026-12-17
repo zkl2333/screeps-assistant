@@ -144,7 +144,9 @@ async function call(fn, outputOptions = {}) {
 /** 命令表里的一项参数 → zod 字段。上限取 min(max, mcpMax)，logs 的 duration 因此在 MCP 里最多 60 秒。 */
 function paramSchema(key, param) {
   let schema;
-  if (param.type === 'room') {
+  if (Array.isArray(param.enum)) {
+    schema = z.enum(param.enum);
+  } else if (param.type === 'room') {
     schema = z.string().regex(ROOM_PATTERN, '房间名格式应为 E1N1 或 W1S2（支持逗号分隔多房）');
   } else if (param.type === 'boolean') {
     schema = z.boolean();
@@ -169,7 +171,7 @@ function toolInputSchema(command) {
     shape[name] = schema;
   }
   shape.target = targetSchema;
-  shape.shard = shardSchema;
+  shape.shard = shape.shard || shardSchema;
   shape.account = accountSchema;
   shape.pick = z.string().optional().describe('先取结果的子路径，支持逗号多路径，例如 stats 或 summary.controller,summary.spawns');
   shape.filter = z.string().optional().describe('过滤数组或对象集合：=、!=（支持 | 多值 OR）、^= 前缀、*= 包含、< <= > >= 数值比较，逗号分隔（且）');

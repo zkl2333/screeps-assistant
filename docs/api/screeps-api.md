@@ -109,8 +109,9 @@
 
 - **状态：** `verified`
 - **验证日期：** 2026-11-05（正式服 shard2，己方房间，只读）
-- **客户端方法：** `api.history(room, tick, shard)`（`ScreepsHttpClient`）
-- **端点：** `GET /room-history/{shard}/{room}/{tick}.json`（路径不在 `/api` 下）
+- **客户端方法：** `api.history(room, tick, shard)`（`ScreepsHttpClient`；`season` 目标通过 `patchSeasonHistory` 改用官方根路径）
+- **端点：** `GET /room-history/{shard}/{room}/{tick}.json`（路径不在 `/api` 下；赛季服 `shardSeason` 同样挂在 `https://screeps.com/room-history/shardSeason/{room}/{base}.json`，而非 `/season/room-history/...`）
+- **赛季归档补充（2026-12-17 实测）：** 第三方免鉴权归档 `https://screeps.defaul.to/s12/room-history/shardSeason/{room}/{base}.json`（含单房块索引 `index.json`）返回结构与官方 100% 一致，缺失块返回 HTTP 404 JSON `{"error":"no history for that room and base"}`。`history`/`incident` 默认仅在 `shardSeason` 官服 404 时回退该归档；正式服 `shard0~shard3`、`shardX` 无归档也不会请求它。
 - **命令：** `node bin/screeps-assistant.js history W1N1 --tick 77949750 [--to 77949780] --target main --shard shard2`
 - `tick` 会向下取整到 100 的倍数，一块覆盖 100 个 tick。**任意房间都有回放**（己方、别人的、没视野的都行），只是**不活跃的房间不记录**。
 - 回包 `{timestamp, room, base, ticks}`：`timestamp` 是这一块写入的 Unix 毫秒（比块结束晚几十秒）；`ticks` 是以 tick 为键的对象。`ticks[base]` 是**完整快照**（`{[_id]: 对象}`，一个典型的己方房间约 360 个对象，不含旗子），之后每个 tick 是**相对上一 tick 的差异**。**每块自己独立**：只取一块就能还原块内任意 tick。块内的 tick 从 `base` 起连续，遇到第一个没记录的 tick 就断，所以可能不足 100 帧。
@@ -142,6 +143,15 @@
 - `api.gameTime(shard)` 缺 shard 时是**同步 throw**，不返回 rejected promise；要统一按失败处理，得用 `async` 包一层（`const attempt = async call => call();`，`src/api/queries.js` 和 `src/api/logs.js` 都这么做）。
 - **只有实时数据，没有历史**：订阅之前打印的日志查不到。活跃的 bot 每个 tick 都可能打印日志（实测 25 秒内收到 23 行），需要过滤和上限。
 - 订阅是 WebSocket 上的只读订阅，不调用 `POST /api/user/console`，所以不占那个 360 次/小时的发送额度。
+
+## 全服 Shard 耗时与 API 状态（`defaul.to/status`）
+
+- **状态：** `verified`
+- **验证日期：** 2026-12-17（免鉴权只读实测）
+- **端点：**
+  - `GET https://screeps.defaul.to/status/api/now`：返回整体状态 `overall`、`summary`、`at`、`every`、`since`、`probes`（`website`/`version`/`shards`/`terrain`/`user`/`season`/`time:<shard>` 可用率与延迟）和 `shards`（覆盖 `shard0~shard3`、`shardX`、`shardSeason` 的实时 `tick`、`mspt`、`median7d`、`stalled`/`slow`、`users`、`rooms`）。
+  - `GET https://screeps.defaul.to/status/api/series?range=24h|7d|30d`：实测仅支持 `24h`（`bucket: 300000`）、`7d`（`1800000`）、`30d`（`7200000`），其它区间名会静默回退 `24h`；Shard 点位为 `[tsMs, avgMspt, maxMspt]`，另含 `probes` 与 `incidents`。
+- **命令：** `node bin/screeps-assistant.js server-status [--shard shard2,shardSeason] [--range 24h]`
 
 ## 上游 CLI
 

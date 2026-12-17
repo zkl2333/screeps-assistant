@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {gclProgress, objectSummary, resolveServerConfig, resolveShards, resolveTarget} = require('../src/api/client');
+const {gclProgress, objectSummary, patchSeasonHistory, resolveServerConfig, resolveShards, resolveTarget} = require('../src/api/client');
 
 // 内置目标不依赖本机 .screeps.yml：传一个不存在的配置路径。
 const NO_CONFIG = path.join(os.tmpdir(), `screeps-assistant-no-config-${process.pid}.yml`);
@@ -243,4 +243,36 @@ assert.equal(facilityRoom.factoryDetails.cooldown, 10);
 assert.equal(facilityRoom.nuker.G, 5000);
 assert.equal(facilityRoom.controller.safeMode, 2000);
 
-console.log('客户端基础测试通过');
+// season 目标官服 room-history 应走根路径 /room-history/shardSeason/...，不影响 main/ptr/pserver。
+(async () => {
+  const seasonReqCalls = [];
+  const originalSeasonHistory = async () => ({unexpected: true});
+  const seasonApi = {
+    isSeasonServer: true,
+    isOfficialServer: true,
+    server: {url: 'https://screeps.com/season/'},
+    history: originalSeasonHistory,
+    req: async (method, url) => {
+      seasonReqCalls.push({method, url});
+      return {ok: 1, base: 392200, ticks: {}};
+    },
+  };
+  patchSeasonHistory(seasonApi);
+  assert.notEqual(seasonApi.history, originalSeasonHistory);
+  await seasonApi.history('W19N28', 392200, 'shardSeason');
+  await seasonApi.history('E1N1', 100);
+  assert.deepEqual(seasonReqCalls, [
+    {method: 'GET', url: 'https://screeps.com/room-history/shardSeason/W19N28/392200.json'},
+    {method: 'GET', url: 'https://screeps.com/room-history/shardSeason/E1N1/100.json'},
+  ]);
+
+  for (const untouched of [
+    {isSeasonServer: false, isOfficialServer: true, server: {url: 'https://screeps.com/'}, history: originalSeasonHistory},
+    {isSeasonServer: false, isOfficialServer: true, server: {url: 'https://screeps.com/ptr/'}, history: originalSeasonHistory},
+    {isSeasonServer: false, isOfficialServer: false, server: {url: 'http://127.0.0.1:21025/'}, history: originalSeasonHistory},
+  ]) {
+    patchSeasonHistory(untouched);
+    assert.equal(untouched.history, originalSeasonHistory);
+  }
+  console.log('客户端基础测试通过');
+})().catch(error => { console.error(error); process.exitCode = 1; });

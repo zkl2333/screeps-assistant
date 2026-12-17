@@ -322,36 +322,176 @@ const HISTORY_MAX_SPAN = 1000;
  * 正式服 2026-11-05 实测：约 30 万 tick 前的块还在，约 30.5 万 tick 前的块已 404；官方实际按写入时间过期，所以这只是粗略分界。
  */
 const HISTORY_RETENTION_TICKS = 300_000;
+const HISTORY_SOURCES = Object.freeze(['auto', 'official', 'archive']);
+const SEASON_ARCHIVE_BASE_URL = 'https://screeps.defaul.to/s12';
+const SEASON_ARCHIVE_SHARD = 'shardSeason';
+const STATUS_API_BASE_URL = 'https://screeps.defaul.to/status/api';
+const SERVER_STATUS_RANGES = Object.freeze(['24h', '7d', '30d']);
+const DEFAULT_EXTERNAL_TIMEOUT_MS = 10_000;
 /** 回放里这两个 user id 不是玩家，也不是合法 ObjectId，不能拿去 userFindById。 */
 const SPECIAL_USERS = Object.freeze({'2': 'Invader', '3': 'Source Keeper'});
+
+function isHttp404(error) {
+  return error?.status === 404 || error?.response?.status === 404;
+}
+
+function isTimeoutError(error) {
+  return error?.name === 'TimeoutError'
+    || error?.name === 'AbortError'
+    || /timeout|aborted/i.test(error?.message || '');
+}
+
+function parseHistorySource(value) {
+  if (value === undefined) return 'auto';
+  const raw = String(value).trim();
+  if (!HISTORY_SOURCES.includes(raw)) {
+    throw new Error(`--source 只支持 auto、official 或 archive，收到：${value}`);
+  }
+  return raw;
+}
+
+function validateHistorySourceForShard(source, shard) {
+  if (source === 'archive' && shard !== SEASON_ARCHIVE_SHARD) {
+    throw new Error(`归档源仅支持 ${SEASON_ARCHIVE_SHARD}，当前 Shard 为 ${shard}`);
+  }
+}
+
+/** 统一请求第三方免鉴权 JSON 接口（含超时与错误文案隔离）。 */
+async function fetchDefaulToJson(url, {
+  fetch: fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_EXTERNAL_TIMEOUT_MS,
+  label = 'screeps.defaul.to',
+  allow404 = false,
+} = {}) {
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('当前运行环境缺少全局 fetch，无法请求外部数据源');
+  }
+  let response;
+  try {
+    response = await fetchImpl(url, {signal: AbortSignal.timeout(timeoutMs)});
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw Object.assign(new Error(`请求 ${label} 超时（>${timeoutMs}ms）：${error?.message || 'timeout'}`), {
+        code: 'EXTERNAL_TIMEOUT',
+        cause: error,
+      });
+    }
+    throw Object.assign(new Error(`请求 ${label} 失败：${error?.message || String(error)}`), {
+      code: 'EXTERNAL_ERROR',
+      cause: error,
+    });
+  }
+  if (allow404 && response.status === 404) return null;
+  if (!response.ok) {
+    throw Object.assign(new Error(`请求 ${label} 返回 HTTP ${response.status}`), {
+      code: 'EXTERNAL_HTTP',
+      status: response.status,
+    });
+  }
+  try {
+    return await response.json();
+  } catch (error) {
+    throw Object.assign(new Error(`解析 ${label} 返回 JSON 失败：${error?.message || String(error)}`), {
+      code: 'EXTERNAL_INVALID_JSON',
+      cause: error,
+    });
+  }
+}
+
+/** 仅为 shardSeason 拉取 defaul.to/s12 免鉴权回放块；非赛季 Shard 绝不外发请求。 */
+async function fetchArchiveHistoryChunk(room, shard, base, {fetch, timeoutMs} = {}) {
+  if (shard !== SEASON_ARCHIVE_SHARD) return null;
+  const url = `${SEASON_ARCHIVE_BASE_URL}/room-history/${SEASON_ARCHIVE_SHARD}/${room}/${base}.json`;
+  return fetchDefaulToJson(url, {
+    fetch,
+    timeoutMs,
+    label: '归档源 defaul.to/s12',
+    allow404: true,
+  });
+}
+
+/** 官方 404 时再读一次 gameTime，给常见缺失原因分类（保留 status: 404 供上层容错判断）。 */
+async function classifyOfficialHistory404(api, {room, shard, base, tick}) {
+  let current;
+  try {
+    current = (await attempt(() => api.gameTime(shard)))?.time;
+  } catch {
+    current = undefined;
+  }
+  const span = `${base}～${base + HISTORY_CHUNK - 1}`;
+  let message;
+  if (!Number.isFinite(current)) {
+    message = `服务器没有 ${room} 的回放块 ${span}（可能还没写完、已过保留期，或房间那时不活跃）`;
+  } else if (tick > current) {
+    message = `tick ${tick} 还没到（当前 tick ${current}）`;
+  } else if (base >= chunkBase(current)) {
+    message = `tick ${tick} 所在的回放块（${span}）还没写完；官方每 ${HISTORY_CHUNK} tick 写一块，现在最新能查到 tick ${chunkBase(current) - 1}`;
+  } else if (current - base > HISTORY_RETENTION_TICKS) {
+    message = `服务器没有 ${room} 的回放块 ${span}：已经过了官方的保留期（实测约 30 万 tick，约 19 天）`;
+  } else {
+    message = `服务器没有 ${room} 的回放块 ${span}：房间那时不活跃，或官方缺了这一块（实测保留期内的活跃房间也偶尔整块 404，换相邻的 tick 试试）`;
+  }
+  return Object.assign(new Error(message), {status: 404});
+}
+
+/**
+ * 取一块房间回放并返回数据与实际命中的来源（official | archive）。
+ * 仅当 Shard 为 shardSeason 且 source 为 auto/archive 时才会访问 defaul.to/s12。
+ */
+async function loadHistoryChunk(api, {room, shard, base, tick, source = 'auto', fetch, timeoutMs}) {
+  const mode = parseHistorySource(source);
+  validateHistorySourceForShard(mode, shard);
+  const span = `${base}～${base + HISTORY_CHUNK - 1}`;
+
+  if (mode === 'archive') {
+    const archiveChunk = await fetchArchiveHistoryChunk(room, shard, base, {fetch, timeoutMs});
+    if (!archiveChunk) {
+      throw Object.assign(new Error(`归档源 defaul.to/s12 没有 ${room} 的回放块 ${span}（HTTP 404）`), {
+        status: 404,
+        archiveStatus: 404,
+      });
+    }
+    return {chunk: archiveChunk, source: 'archive'};
+  }
+
+  try {
+    return {chunk: await api.history(room, base, shard), source: 'official'};
+  } catch (error) {
+    if (!isHttp404(error)) throw error;
+    if (mode === 'official' || shard !== SEASON_ARCHIVE_SHARD) {
+      throw await classifyOfficialHistory404(api, {room, shard, base, tick});
+    }
+    let archiveChunk;
+    let archiveError = null;
+    try {
+      archiveChunk = await fetchArchiveHistoryChunk(room, shard, base, {fetch, timeoutMs});
+    } catch (err) {
+      archiveError = err;
+    }
+    if (archiveChunk) return {chunk: archiveChunk, source: 'archive'};
+    const officialErr = await classifyOfficialHistory404(api, {room, shard, base, tick});
+    if (archiveError) {
+      throw Object.assign(new Error(`${officialErr.message}；回退${archiveError.message}`), {
+        code: archiveError.code,
+        status: archiveError.status,
+        archiveError,
+      });
+    }
+    throw Object.assign(new Error(`${officialErr.message}；已尝试回退归档源 defaul.to/s12 同样返回 404`), {
+      status: 404,
+      archiveStatus: 404,
+    });
+  }
+}
 
 /**
  * 取一块房间回放。取不到时官方返回 404，响应里分不出原因：这一块还没写完、已过保留期、房间那时不活跃，
  * 保留期内的活跃房间也偶尔整块缺失；再读一次当前 tick 猜最可能的一种，读不到就给通用说明。其它错误原样抛出。
  * tick 是这一块里用户要的那个 tick。
  */
-async function fetchHistoryChunk(api, {room, shard, base, tick}) {
-  try {
-    return await api.history(room, base, shard);
-  } catch (error) {
-    if (error?.status !== 404 && error?.response?.status !== 404) throw error;
-    let current;
-    try {
-      current = (await attempt(() => api.gameTime(shard)))?.time;
-    } catch {
-      current = undefined;
-    }
-    const span = `${base}～${base + HISTORY_CHUNK - 1}`;
-    if (!Number.isFinite(current)) throw new Error(`服务器没有 ${room} 的回放块 ${span}（可能还没写完、已过保留期，或房间那时不活跃）`);
-    if (tick > current) throw new Error(`tick ${tick} 还没到（当前 tick ${current}）`);
-    if (base >= chunkBase(current)) {
-      throw new Error(`tick ${tick} 所在的回放块（${span}）还没写完；官方每 ${HISTORY_CHUNK} tick 写一块，现在最新能查到 tick ${chunkBase(current) - 1}`);
-    }
-    if (current - base > HISTORY_RETENTION_TICKS) {
-      throw new Error(`服务器没有 ${room} 的回放块 ${span}：已经过了官方的保留期（实测约 30 万 tick，约 19 天）`);
-    }
-    throw new Error(`服务器没有 ${room} 的回放块 ${span}：房间那时不活跃，或官方缺了这一块（实测保留期内的活跃房间也偶尔整块 404，换相邻的 tick 试试）`);
-  }
+async function fetchHistoryChunk(api, params) {
+  const {chunk} = await loadHistoryChunk(api, params);
+  return chunk;
 }
 
 /**
@@ -373,13 +513,51 @@ async function resolveUsernames(api, ids) {
   return users;
 }
 
+function summarizeChunkSources(chunkMeta) {
+  const official = chunkMeta.filter(m => m.source === 'official').map(m => m.base);
+  const archive = chunkMeta.filter(m => m.source === 'archive').map(m => m.base);
+  const source = official.length && archive.length ? 'mixed' : archive.length ? 'archive' : 'official';
+  return {source, sources: {official, archive}};
+}
+
+/** 批量拉取 [tick, to] 覆盖的回放块，汇总命中来源并在容错模式下隔离第三方归档抖动。 */
+async function loadHistoryChunks(api, {room, shard, tick, to, source, bestEffort, fetch, timeoutMs}) {
+  const chunks = [];
+  const chunkMeta = [];
+  const missingChunks = [];
+  const warnings = [];
+  let lastError = null;
+
+  for (let base = chunkBase(tick); base <= chunkBase(to); base += HISTORY_CHUNK) {
+    try {
+      const loaded = await loadHistoryChunk(api, {room, shard, base, tick: Math.max(tick, base), source, fetch, timeoutMs});
+      chunks.push(loaded.chunk);
+      chunkMeta.push({base, source: loaded.source});
+    } catch (error) {
+      if (!bestEffort) throw error;
+      const isFallbackFailure = error?.archiveStatus === 404 || Boolean(error?.archiveError);
+      if (!isHttp404(error) && !isFallbackFailure) throw error;
+      lastError = error;
+      const span = `${base}～${base + HISTORY_CHUNK - 1}`;
+      missingChunks.push(span);
+      if (error?.archiveError) {
+        warnings.push(`回放块 ${span} 官服 404，回退${error.archiveError.message}，已跳过`);
+      }
+    }
+  }
+
+  return {chunks, ...summarizeChunkSources(chunkMeta), missingChunks, warnings, lastError};
+}
+
 /**
- * 官方房间回放（room-history）：任意房间都能查，不需要视野。只给 tick 时还原那一刻的房间现场（和 room --objects 同形状的对象数组）；
+ * 官方房间回放（room-history）：任意房间都能查，不需要视野；shardSeason 在官服 404 时可回退 defaul.to/s12 归档。
+ * 只给 tick 时还原那一刻的房间现场（和 room --objects 同形状的对象数组）；
  * 再给 to 时返回 (tick, to] 内每个对象的变化记录。带 user 的结果补上 username。
  * bestEffort 为 true 时，自动将未写完的最新块截断到最新完整块并跳过缺失 404 块（提示输出到 stderr）。
  */
 async function getRoomHistory(options = {}) {
   if (!options.room) throw new Error('history 查询需要 room');
+  const source = parseHistorySource(options.source);
   const tick = parseTick(options.tick, '--tick');
   if (tick === undefined) throw new Error('history 需要 --tick <tick>（房间回放）；房间统计请用 overview <房间>');
   const to = parseTick(options.to, '--to');
@@ -391,10 +569,11 @@ async function getRoomHistory(options = {}) {
     if (to - tick > HISTORY_MAX_SPAN) throw new Error(`--tick 到 --to 最多相隔 ${HISTORY_MAX_SPAN} tick（收到 ${to - tick}）；缩小范围，或分段查询`);
   }
   const {api, shard} = await client.context(options);
+  validateHistorySourceForShard(source, shard);
   const bestEffort = Boolean(options.bestEffort);
   let effectiveTo = to;
 
-  if (bestEffort && effectiveTo !== undefined) {
+  if (bestEffort && effectiveTo !== undefined && source !== 'archive') {
     const current = await attempt(() => api.gameTime(shard)).then(r => r?.time).catch(() => undefined);
     if (Number.isFinite(current)) {
       const latestComplete = chunkBase(current) - 1;
@@ -408,32 +587,40 @@ async function getRoomHistory(options = {}) {
     }
   }
 
-  const chunks = [];
-  const missingChunks = [];
-  for (let base = chunkBase(tick); base <= chunkBase(effectiveTo ?? tick); base += HISTORY_CHUNK) {
-    if (!bestEffort || effectiveTo === undefined) {
-      chunks.push(await fetchHistoryChunk(api, {room: options.room, shard, base, tick: Math.max(tick, base)}));
-      continue;
-    }
-    try {
-      chunks.push(await api.history(options.room, base, shard));
-    } catch (error) {
-      if (error?.status !== 404 && error?.response?.status !== 404) throw error;
-      missingChunks.push(`${base}～${base + HISTORY_CHUNK - 1}`);
-    }
-  }
+  const loaded = await loadHistoryChunks(api, {
+    room: options.room,
+    shard,
+    tick,
+    to: effectiveTo ?? tick,
+    source,
+    bestEffort: bestEffort && effectiveTo !== undefined,
+    fetch: options.fetch,
+    timeoutMs: options.timeoutMs,
+  });
 
-  if (bestEffort && !chunks.length) {
+  if (bestEffort && !loaded.chunks.length) {
+    if (loaded.lastError) throw loaded.lastError;
     throw new Error(`服务器没有 ${options.room} 在 ${tick}～${effectiveTo} 内的任何可用回放块（全部 404）`);
   }
-  if (missingChunks.length) {
-    console.error(`提示：已跳过 ${missingChunks.length} 个缺失回放块：${missingChunks.join('、')}`);
+  if (loaded.missingChunks.length) {
+    console.error(`提示：已跳过 ${loaded.missingChunks.length} 个缺失回放块：${loaded.missingChunks.join('、')}`);
+  }
+  for (const warning of loaded.warnings) console.error(`提示：${warning}`);
+  if (loaded.sources.archive.length) {
+    const archiveSpans = loaded.sources.archive.map(b => `${b}～${b + HISTORY_CHUNK - 1}`).join('、');
+    console.error(`提示：数据来源 ${loaded.source}，其中归档源 defaul.to/s12 命中块：${archiveSpans}`);
   }
 
   const result = effectiveTo === undefined
-    ? Object.values(replayState(chunks[0], tick))
-    : replayChanges(chunks, tick, effectiveTo, {changed: options.changed, bestEffort});
-  return withUsernames(result, await resolveUsernames(api, result.map(item => item.user)));
+    ? Object.values(replayState(loaded.chunks[0], tick))
+    : replayChanges(loaded.chunks, tick, effectiveTo, {changed: options.changed, bestEffort});
+  const output = withUsernames(result, await resolveUsernames(api, result.map(item => item.user)));
+  Object.defineProperties(output, {
+    source: {value: loaded.source, enumerable: false},
+    sources: {value: loaded.sources, enumerable: false},
+    ...(loaded.warnings.length ? {warnings: {value: loaded.warnings, enumerable: false}} : {}),
+  });
+  return output;
 }
 
 const MEMORY_LIMIT_BYTES = 2 * 1024 * 1024;
@@ -496,9 +683,10 @@ function buildIncidentTimeline({room, shard, fromTick, toTick, records = [], ove
   return {room, shard, fromTick, toTick, eventCount: events.length, timeline: events};
 }
 
-/** 战后时间线：自动串联 history 关键变化与 overview 损失格（默认容错跳过缺失块并截断未落盘块）。 */
+/** 战后时间线：自动串联 history 关键变化与 overview 损失格（默认容错跳过缺失块并截断未落盘块，shardSeason 支持归档回退）。 */
 async function getIncident(options = {}) {
   if (!options.room) throw new Error('incident 查询需要 room');
+  const source = parseHistorySource(options.source);
   const tick = parseTick(options.tick, '--tick');
   if (tick === undefined) throw new Error('incident 需要 --tick <起始tick>');
   const to = options.to === undefined ? tick + 100 : parseTick(options.to, '--to');
@@ -506,30 +694,57 @@ async function getIncident(options = {}) {
   if (to - tick > HISTORY_MAX_SPAN) throw new Error(`--tick 到 --to 最多相隔 ${HISTORY_MAX_SPAN} tick（收到 ${to - tick}）`);
 
   const {api, shard} = await client.context(options);
+  validateHistorySourceForShard(source, shard);
   let effectiveTo = to;
-  const current = await attempt(() => api.gameTime(shard)).then(r => r?.time).catch(() => undefined);
-  if (Number.isFinite(current)) {
-    const latestComplete = chunkBase(current) - 1;
-    if (effectiveTo > latestComplete && latestComplete > tick) {
-      effectiveTo = latestComplete;
+  if (source !== 'archive') {
+    const current = await attempt(() => api.gameTime(shard)).then(r => r?.time).catch(() => undefined);
+    if (Number.isFinite(current)) {
+      const latestComplete = chunkBase(current) - 1;
+      if (effectiveTo > latestComplete && latestComplete > tick) {
+        effectiveTo = latestComplete;
+      }
     }
   }
-  const chunks = [];
-  for (let base = chunkBase(tick); base <= chunkBase(effectiveTo); base += HISTORY_CHUNK) {
-    try {
-      chunks.push(await api.history(options.room, base, shard));
-    } catch (error) {
-      if (error?.status !== 404 && error?.response?.status !== 404) throw error;
-    }
+  const loaded = await loadHistoryChunks(api, {
+    room: options.room,
+    shard,
+    tick,
+    to: effectiveTo,
+    source,
+    bestEffort: true,
+    fetch: options.fetch,
+    timeoutMs: options.timeoutMs,
+  });
+  if (!loaded.chunks.length) {
+    if (loaded.lastError) throw loaded.lastError;
+    await fetchHistoryChunk(api, {
+      room: options.room,
+      shard,
+      base: chunkBase(tick),
+      tick,
+      source,
+      fetch: options.fetch,
+      timeoutMs: options.timeoutMs,
+    });
   }
-  if (!chunks.length) {
-    await fetchHistoryChunk(api, {room: options.room, shard, base: chunkBase(tick), tick});
-  }
-  const records = replayChanges(chunks, tick, effectiveTo, {bestEffort: true});
+  const records = replayChanges(loaded.chunks, tick, effectiveTo, {bestEffort: true});
   const withUsers = withUsernames(records, await resolveUsernames(api, records.map(item => item.user)));
   const overview = await attempt(() => getRoomStats({...options, interval: 8})).catch(() => null);
   const overviewStats = overview?.stats?.creepsLost || [];
-  return buildIncidentTimeline({room: options.room, shard, fromTick: tick, toTick: effectiveTo, records: withUsers, overviewStats});
+  const timeline = buildIncidentTimeline({
+    room: options.room,
+    shard,
+    fromTick: tick,
+    toTick: effectiveTo,
+    records: withUsers,
+    overviewStats,
+  });
+  return {
+    ...timeline,
+    source: loaded.source,
+    sources: loaded.sources,
+    ...(loaded.warnings.length ? {warnings: loaded.warnings} : {}),
+  };
 }
 
 /** 按路径读 Memory，返回解码后的值；省略路径读整个 Memory；传 stats 时返回占用排行；支持多分片。 */
@@ -1041,11 +1256,178 @@ async function getStatus(options = {}) {
   }
 }
 
+function medianSorted(sorted) {
+  if (!sorted.length) return null;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function roundMspt(value, decimals = 0) {
+  if (value === null || !Number.isFinite(value)) return null;
+  if (!decimals) return Math.round(value);
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+/** 汇总单个 Shard 在 /series 窗口内的 mspt 分布与异常窗口数量。 */
+function summarizeShardSeries(points, shardNow) {
+  if (!Array.isArray(points) || !points.length) return null;
+  const avgs = [];
+  let worstMax = null;
+  let slowBuckets = 0;
+  const slowThreshold = shardNow?.median7d > 0 ? Math.max(shardNow.median7d * 1.5, 5000) : 5000;
+  for (const point of points) {
+    if (!Array.isArray(point)) continue;
+    const avg = point[1];
+    const max = Number.isFinite(point[2]) ? point[2] : avg;
+    if (!Number.isFinite(avg)) continue;
+    avgs.push(avg);
+    if (worstMax === null || max > worstMax) worstMax = max;
+    if (avg >= slowThreshold) slowBuckets += 1;
+  }
+  if (!avgs.length) return null;
+  const sorted = [...avgs].sort((a, b) => a - b);
+  const p95 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
+  const hints = [];
+  if (shardNow?.stalled) hints.push('当前处于 stalled 停顿状态');
+  if (shardNow?.slow) hints.push('当前处于 slow 高耗时状态');
+  if (slowBuckets > 0) hints.push(`${slowBuckets} 个时间窗均值 >= ${Math.round(slowThreshold)}ms（峰值 ${roundMspt(worstMax)}ms）`);
+  return {
+    sampleCount: avgs.length,
+    minMspt: roundMspt(sorted[0]),
+    medianMspt: roundMspt(medianSorted(sorted)),
+    p95Mspt: roundMspt(p95),
+    maxMspt: roundMspt(sorted[sorted.length - 1]),
+    worstMaxMspt: roundMspt(worstMax),
+    slowBuckets,
+    anomalyHint: hints.length ? hints.join('；') : null,
+  };
+}
+
+function summarizeStatusProbes(probes, filterShards = []) {
+  const rawProbes = Array.isArray(probes)
+    ? probes
+    : Object.entries(probes || {}).map(([name, probe]) => ({name, ...probe}));
+  const filterSet = new Set(filterShards);
+  const selected = rawProbes.filter(probe => {
+    const name = probe?.name;
+    if (!name) return false;
+    if (!filterSet.size) return true;
+    return !name.startsWith('time:') || filterSet.has(name.slice('time:'.length));
+  });
+  let okCount = 0;
+  let failCount = 0;
+  const failed = [];
+  const items = {};
+  for (const probe of selected) {
+    const ok = Boolean(probe?.ok);
+    const err = probe?.err ?? probe?.error ?? null;
+    if (ok) okCount += 1;
+    else {
+      failCount += 1;
+      failed.push({name: probe.name, label: probe?.label ?? null, status: probe?.status ?? null, ms: probe?.ms ?? null, err});
+    }
+    items[probe.name] = {
+      label: probe?.label ?? null,
+      ok,
+      status: probe?.status ?? null,
+      ms: probe?.ms ?? null,
+      uptime: probe?.uptime ?? (probe?.uptime24h !== undefined ? {d1: probe.uptime24h} : null),
+      latency: probe?.latency ?? (probe?.medianMs !== undefined || probe?.p95Ms !== undefined
+        ? {p50: probe.medianMs ?? null, p95: probe.p95Ms ?? null}
+        : null),
+      ...(err ? {err} : {}),
+    };
+  }
+  return {total: selected.length, okCount, failCount, failed, items};
+}
+
+/**
+ * 全服 Shard 耗时与官方 API 状态监控（免鉴权，消费 screeps.defaul.to/status/api）：
+ * 默认读取 /now 实时态；传 --range (24h|7d|30d) 时并行拉取 /series 并汇总统计摘要，支持 --shard 过滤。
+ */
+async function getServerStatus(options = {}) {
+  const range = options.range === undefined ? undefined : String(options.range).trim();
+  if (options.range !== undefined && !SERVER_STATUS_RANGES.includes(range)) {
+    throw new Error(`--range 只支持 ${SERVER_STATUS_RANGES.slice(0, -1).join('、')} 或 ${SERVER_STATUS_RANGES.at(-1)}，收到：${options.range}`);
+  }
+  const requestedShards = splitCsv(options.shard);
+  const filterShards = requestedShards.length === 1 && requestedShards[0] === 'all'
+    ? []
+    : [...new Set(requestedShards)];
+  const fetchOpts = {fetch: options.fetch, timeoutMs: options.timeoutMs, label: 'screeps.defaul.to/status'};
+
+  const [now, series] = await Promise.all([
+    fetchDefaulToJson(`${STATUS_API_BASE_URL}/now`, fetchOpts),
+    range ? fetchDefaulToJson(`${STATUS_API_BASE_URL}/series?range=${encodeURIComponent(range)}`, fetchOpts) : Promise.resolve(null),
+  ]);
+
+  const rawShards = Array.isArray(now?.shards)
+    ? now.shards
+    : Object.entries(now?.shards || {}).map(([name, info]) => ({name, ...info}));
+  const nowShards = Object.fromEntries(rawShards.filter(info => info?.name).map(info => [info.name, info]));
+  const availableShards = Object.keys(nowShards);
+  if (filterShards.length) {
+    const unknown = filterShards.filter(name => !nowShards[name]);
+    if (unknown.length) {
+      throw new Error(`未找到 Shard：${unknown.join(', ')}；可用：${availableShards.join(', ')}`);
+    }
+  }
+  const selectedNames = filterShards.length ? filterShards : availableShards;
+  const shardSet = new Set(selectedNames);
+  const allShardSet = new Set(availableShards);
+
+  const shards = selectedNames.map(name => {
+    const info = nowShards[name];
+    const entry = {
+      name: info?.name || name,
+      season: Boolean(info?.season),
+      tick: info?.tick ?? null,
+      mspt: roundMspt(info?.mspt, 1),
+      median7d: roundMspt(info?.median7d, 1),
+      stalled: Boolean(info?.stalled),
+      slow: Boolean(info?.slow),
+      users: info?.users ?? null,
+      rooms: info?.rooms ?? null,
+      at: info?.at ?? null,
+    };
+    if (series) {
+      entry.series = summarizeShardSeries(series?.shards?.[name], entry);
+    }
+    return entry;
+  });
+
+  const result = {
+    source: 'https://screeps.defaul.to/status',
+    overall: now?.overall ?? null,
+    summary: now?.summary ?? null,
+    checkedAt: now?.at ?? null,
+    everyMs: now?.every ?? null,
+    since: now?.since ?? null,
+    ...(range ? {range, bucketMs: series?.bucket ?? null} : {}),
+    shards,
+    probes: summarizeStatusProbes(now?.probes, filterShards),
+  };
+  if (series) {
+    const incidents = Array.isArray(series.incidents) ? series.incidents : [];
+    result.incidents = filterShards.length
+      ? incidents.filter(item => {
+        const target = item?.name ?? item?.target;
+        if (typeof target === 'string' && target.startsWith('time:')) return shardSet.has(target.slice('time:'.length));
+        return !allShardSet.has(target) || shardSet.has(target);
+      })
+      : incidents;
+  }
+  return result;
+}
+
 module.exports = {
   BOOST_RESOURCES,
   HISTORY_MAX_SPAN,
   HISTORY_RETENTION_TICKS,
+  HISTORY_SOURCES,
   SEGMENT_LIMIT_BYTES,
+  SERVER_STATUS_RANGES,
   buildIncidentTimeline,
   decodeMemoryValue,
   decodeSegmentValue,
@@ -1071,6 +1453,7 @@ module.exports = {
   getRoomObjects,
   getRoomStats,
   getSegment,
+  getServerStatus,
   getStatus,
   getStock,
   getSummary,

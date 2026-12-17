@@ -865,6 +865,282 @@ const {applyOutputOptions} = require('../src/cli/output');
         client.resolveServerConfig = origResolveServer;
       }
     }
+
+    // season shardSeason 回放归档回退、来源控制与错误隔离
+    {
+      const snap = {c1: {_id: 'c1', type: 'creep', name: 'scout', user: 'u1', x: 10, y: 12, hits: 100}};
+      const makeChunk = (b, overrides = {}) => {
+        const ticks = {[b]: snap};
+        for (let t = b + 1; t < b + 100; t += 1) ticks[t] = overrides[t] || {};
+        return {base: b, room: 'W19N28', ticks};
+      };
+      const jsonResponse = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => body,
+      });
+      const err404 = () => Object.assign(new Error('Not found'), {status: 404});
+
+      // 1) shardSeason 官服 404 时自动回退 defaul.to/s12 成功，且保持数组返回值与来源元数据
+      const archiveUrls = [];
+      client.context = mockContext({
+        gameTime: async () => ({ok: 1, time: 400_000}),
+        history: async () => { throw err404(); },
+        userFindById: async () => ({user: {username: 'SeasonPlayer'}}),
+      });
+      const archiveRecords = await queries.getRoomHistory({
+        target: 'season',
+        shard: 'shardSeason',
+        room: 'W19N28',
+        tick: 22250,
+        fetch: async url => {
+          archiveUrls.push(url);
+          return jsonResponse(200, makeChunk(22200));
+        },
+      });
+      assert.equal(Array.isArray(archiveRecords), true);
+      assert.equal(archiveRecords.length, 1);
+      assert.equal(archiveRecords[0].username, 'SeasonPlayer');
+      assert.equal(archiveRecords.source, 'archive');
+      assert.deepEqual(archiveRecords.sources, {official: [], archive: [22200]});
+      assert.deepEqual(archiveUrls, ['https://screeps.defaul.to/s12/room-history/shardSeason/W19N28/22200.json']);
+
+      // 2) 官服与归档双 404：保留官服 404 上下文与归档 404 提示
+      await assert.rejects(
+        () => queries.getRoomHistory({
+          target: 'season',
+          shard: 'shardSeason',
+          room: 'W19N28',
+          tick: 22250,
+          fetch: async () => jsonResponse(404, {error: 'no history for that room and base'}),
+        }),
+        error => {
+          assert.match(error.message, /保留期|404/);
+          assert.match(error.message, /defaul\.to\/s12.*404|归档.*404/);
+          return true;
+        },
+      );
+
+      // 3) 归档超时 / 5xx 错误隔离：单块直接查清晰报错；incident / bestEffort 跨块时绝不破坏官服正常块
+      await assert.rejects(
+        () => queries.getRoomHistory({
+          target: 'season',
+          shard: 'shardSeason',
+          room: 'W19N28',
+          tick: 22250,
+          fetch: async () => { throw Object.assign(new Error('The operation was aborted due to timeout'), {name: 'TimeoutError'}); },
+        }),
+        error => {
+          assert.match(error.message, /保留期|404/);
+          assert.match(error.message, /defaul\.to\/s12.*超时/);
+          return true;
+        },
+      );
+
+      client.context = mockContext({
+        gameTime: async () => ({ok: 1, time: 392_500}),
+        history: async (room, base) => {
+          if (base === 392100) throw err404();
+          return makeChunk(392200, {392210: {c1: {hits: 40}}});
+        },
+        userFindById: async () => ({user: {username: 'SeasonPlayer'}}),
+      });
+      const isolatedIncident = await queries.getIncident({
+        target: 'season',
+        shard: 'shardSeason',
+        room: 'W19N28',
+        tick: 392150,
+        to: 392250,
+        fetch: async () => jsonResponse(502, {error: 'bad gateway'}),
+      });
+      assert.equal(isolatedIncident.source, 'official');
+      assert.deepEqual(isolatedIncident.sources, {official: [392200], archive: []});
+      assert.ok(isolatedIncident.timeline.some(ev => ev.tick === 392210 && ev.kind === 'changed' && ev.changes?.hits === 40));
+      assert.ok(isolatedIncident.warnings?.some(w => /defaul\.to\/s12/.test(w) && /502/.test(w)));
+
+      // 4) 正式服 shard2 官服 404 绝不误打 defaul.to/s12；--source 参数边界校验
+      let mainFetchCalls = 0;
+      client.context = mockContext({
+        gameTime: async () => ({ok: 1, time: 77_950_310}),
+        history: async () => { throw err404(); },
+      });
+      await assert.rejects(
+        () => queries.getRoomHistory({
+          target: 'main',
+          shard: 'shard2',
+          room: 'W1N1',
+          tick: 77_000_050,
+          fetch: async () => {
+            mainFetchCalls += 1;
+            return jsonResponse(200, {});
+          },
+        }),
+        /保留期/,
+      );
+      assert.equal(mainFetchCalls, 0);
+
+      await assert.rejects(
+        () => queries.getRoomHistory({
+          target: 'main',
+          shard: 'shard2',
+          room: 'W1N1',
+          tick: 77_000_050,
+          source: 'archive',
+          fetch: async () => { mainFetchCalls += 1; return jsonResponse(200, {}); },
+        }),
+        /仅支持 shardSeason/,
+      );
+      await assert.rejects(
+        () => queries.getRoomHistory({target: 'season', shard: 'shardSeason', room: 'W19N28', tick: 22250, source: 'mirror'}),
+        /--source 只支持 auto、official 或 archive/,
+      );
+      client.context = mockContext({
+        gameTime: async () => ({ok: 1, time: 400_000}),
+        history: async () => { throw err404(); },
+      });
+      await assert.rejects(
+        () => queries.getRoomHistory({
+          target: 'season',
+          shard: 'shardSeason',
+          room: 'W19N28',
+          tick: 22250,
+          source: 'official',
+          fetch: async () => { mainFetchCalls += 1; return jsonResponse(200, {}); },
+        }),
+        /保留期/,
+      );
+      assert.equal(mainFetchCalls, 0);
+
+      // 5) incident 跨块混合来源（块 392100 走归档 + 块 392200 走官服）正确拼接并标记 mixed
+      client.context = mockContext({
+        gameTime: async () => ({ok: 1, time: 392_500}),
+        history: async (room, base) => {
+          if (base === 392100) throw err404();
+          return makeChunk(392200, {392220: {c1: {hits: 20}}});
+        },
+        userFindById: async () => ({user: {username: 'SeasonPlayer'}}),
+      });
+      const mixedIncident = await queries.getIncident({
+        target: 'season',
+        shard: 'shardSeason',
+        room: 'W19N28',
+        tick: 392150,
+        to: 392250,
+        fetch: async url => {
+          assert.match(url, /392100\.json$/);
+          return jsonResponse(200, makeChunk(392100, {392180: {c1: {hits: 60}}}));
+        },
+      });
+      assert.equal(mixedIncident.source, 'mixed');
+      assert.deepEqual(mixedIncident.sources, {official: [392200], archive: [392100]});
+      assert.deepEqual(
+        mixedIncident.timeline.filter(ev => ev.kind === 'changed').map(ev => ev.tick),
+        [392180, 392200, 392220],
+      );
+    }
+
+    // server-status：/now 与 /series 解析、--shard 过滤、--range 统计与异常报错
+    {
+      const nowPayload = {
+        at: 1797520960442,
+        every: 60000,
+        since: 1789749414926,
+        overall: 'ok',
+        summary: 'All systems operational',
+        probes: [
+          {name: 'website', label: 'Website', ok: true, status: 301, ms: 13, err: null, at: 1797520960442, uptime: {d1: 100, d7: 100, d30: 100}, latency: {p50: 12, p95: 62}},
+          {name: 'time:shard2', label: 'Game time, shard2', ok: true, status: 200, ms: 10, err: null, at: 1797520960442, uptime: {d1: 100, d7: 100, d30: 100}, latency: {p50: 8, p95: 20}},
+          {name: 'time:shardSeason', label: 'Game time, shardSeason', ok: false, status: 504, ms: 5000, err: 'timeout', at: 1797520960442, uptime: {d1: 95, d7: 98, d30: 99}, latency: {p50: 70, p95: 210}},
+        ],
+        shards: [
+          {name: 'shard2', season: false, tick: 78_000_123, mspt: 2850, median7d: 2600, stalled: false, slow: false, users: 120, rooms: 1800, at: 1797520960442},
+          {name: 'shardX', season: false, tick: 65_000_000, mspt: 3100, median7d: 2900, stalled: false, slow: false, users: 80, rooms: 900, at: 1797520960442},
+          {name: 'shardSeason', season: true, tick: 392_255, mspt: 1200, median7d: 950, stalled: false, slow: true, users: 45, rooms: 310, at: 1797520960442},
+        ],
+      };
+      const seriesPayload = {
+        range: '24h',
+        bucket: 300000,
+        shards: {
+          shard2: [
+            [1700000000000, 2400, 2600],
+            [1700000300000, 2600, 2900],
+            [1700000600000, 2800, 3100],
+            [1700000900000, 5200, 6100],
+          ],
+          shardSeason: [
+            [1700000000000, 900, 1000],
+            [1700000300000, 1000, 1200],
+          ],
+        },
+        probes: {website: [[1700000000000, 10, 10]]},
+        incidents: [
+          {name: 'shardSeason', label: 'shardSeason', from: 1700000000000, to: 1700000300000, samples: 1, errors: ['slow']},
+          {name: 'shardX', label: 'shardX', from: 1700000000000, to: 1700000300000, samples: 1, errors: ['timeout']},
+        ],
+      };
+      const jsonOk = body => ({ok: true, status: 200, json: async () => body});
+
+      // 默认仅查 /now
+      const urls = [];
+      const baseStatus = await queries.getServerStatus({
+        fetch: async url => {
+          urls.push(url);
+          return jsonOk(nowPayload);
+        },
+      });
+      assert.deepEqual(urls, ['https://screeps.defaul.to/status/api/now']);
+      assert.equal(baseStatus.overall, 'ok');
+      assert.equal(baseStatus.shards.length, 3);
+      assert.equal(baseStatus.probes.okCount, 2);
+      assert.equal(baseStatus.probes.failCount, 1);
+      assert.deepEqual(baseStatus.probes.items.website.uptime, {d1: 100, d7: 100, d30: 100});
+
+      // 按 --shard 过滤 + --range 24h 汇总统计
+      const rangeUrls = [];
+      const filtered = await queries.getServerStatus({
+        shard: 'shard2,shardSeason',
+        range: '24h',
+        fetch: async url => {
+          rangeUrls.push(url);
+          return url.includes('/series') ? jsonOk(seriesPayload) : jsonOk(nowPayload);
+        },
+      });
+      assert.equal(rangeUrls.length, 2);
+      assert.ok(rangeUrls.some(u => u.endsWith('/series?range=24h')));
+      assert.deepEqual(filtered.shards.map(s => s.name), ['shard2', 'shardSeason']);
+      const s2 = filtered.shards.find(s => s.name === 'shard2');
+      assert.equal(s2.series.sampleCount, 4);
+      assert.equal(s2.series.minMspt, 2400);
+      assert.equal(s2.series.maxMspt, 5200);
+      assert.equal(s2.series.worstMaxMspt, 6100);
+      assert.equal(s2.series.medianMspt, 2700);
+      assert.ok(s2.series.p95Mspt >= 4000);
+      assert.deepEqual(filtered.incidents.map(i => i.name), ['shardSeason']);
+
+      // 非法 --range 与未知 --shard 在错误场景给出清晰提示
+      let shouldNotFetch = 0;
+      await assert.rejects(
+        () => queries.getServerStatus({range: '12h', fetch: async () => { shouldNotFetch += 1; }}),
+        /--range 只支持 24h、7d 或 30d/,
+      );
+      assert.equal(shouldNotFetch, 0);
+
+      await assert.rejects(
+        () => queries.getServerStatus({shard: 'shard99', fetch: async () => jsonOk(nowPayload)}),
+        /未找到分片|未找到 Shard/,
+      );
+
+      // 第三方 5xx 与超时清晰报错
+      await assert.rejects(
+        () => queries.getServerStatus({fetch: async () => ({ok: false, status: 503, json: async () => ({})})}),
+        /screeps\.defaul\.to.*503/,
+      );
+      await assert.rejects(
+        () => queries.getServerStatus({fetch: async () => { throw Object.assign(new Error('timeout'), {name: 'TimeoutError'}); }}),
+        /screeps\.defaul\.to.*超时/,
+      );
+    }
   } finally {
     client.context = originalContext;
     client.resolveTarget = originalResolveTarget;
