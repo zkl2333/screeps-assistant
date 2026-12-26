@@ -1,14 +1,18 @@
 'use strict';
 
+const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const {parse} = require('yaml');
 const {ScreepsConfigManager, ScreepsHttpClient} = require('screeps-api');
+const {patchLanCompat} = require('./lan-transport');
 
-const CONFIG_FILE = path.join(__dirname, '..', '..', '.screeps.yml');
-const AUTH_CACHE_FILE = path.join(__dirname, '..', '..', '.cache', 'auth-me.json');
+const REPO_ROOT = path.join(__dirname, '..', '..');
+const CONFIG_FILE = path.join(REPO_ROOT, '.screeps.yml');
+const AUTH_CACHE_FILE = path.join(REPO_ROOT, '.cache', 'auth-me.json');
 const AUTH_CACHE_TTL_MS = 5 * 60 * 1000;
 const memoryAuthCache = new Map();
+let cachedWorktreeConfig;
 
 const OFFICIAL_SHARDS = Object.freeze(['shard0', 'shard1', 'shard2', 'shard3', 'shardX']);
 
@@ -21,18 +25,65 @@ const TARGETS = Object.freeze({
   pserver: Object.freeze({server: 'pserver', app: 'pserver', shards: Object.freeze(['shard0']), defaultShard: 'shard0', codeBranch: 'default'}),
 });
 
+/**
+ * 解析 .screeps.yml 路径：
+ * - 显式传入 `file` 时严格按入参校验，不做 worktree 回退（保证单测与显式路径语义一致）；
+ * - 省略 `file` 时优先读当前仓库根目录的 `.screeps.yml`，若不存在（如在 git worktree 中运行），
+ *   通过 `git rev-parse --path-format=absolute --git-common-dir` 回退查找主仓库根目录下的 `.screeps.yml`。
+ */
+function resolveConfigFile(file, options = {}) {
+  if (file !== undefined) return file;
+
+  const useDefaults = !options.repoRoot && !options.existsSync && !options.execFileSync;
+  const repoRoot = options.repoRoot || REPO_ROOT;
+  const existsSync = options.existsSync || fs.existsSync;
+  const execFileSyncImpl = options.execFileSync || execFileSync;
+  const localFile = path.join(repoRoot, '.screeps.yml');
+
+  if (existsSync(localFile)) return localFile;
+  if (useDefaults && cachedWorktreeConfig !== undefined) {
+    if (cachedWorktreeConfig === null) return localFile;
+    if (existsSync(cachedWorktreeConfig)) return cachedWorktreeConfig;
+  }
+
+  let commonGitDir;
+  try {
+    commonGitDir = execFileSyncImpl('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    if (useDefaults) cachedWorktreeConfig = null;
+    return localFile;
+  }
+
+  if (commonGitDir) {
+    const mainFile = path.resolve(commonGitDir, '..', '.screeps.yml');
+    if (mainFile !== localFile && existsSync(mainFile)) {
+      if (useDefaults) cachedWorktreeConfig = mainFile;
+      return mainFile;
+    }
+  }
+
+  if (useDefaults) cachedWorktreeConfig = null;
+  return localFile;
+}
+
 /** 读取并解析本地 .screeps.yml；不存在时报错提示。 */
-function loadRawConfig(file = CONFIG_FILE) {
-  if (!fs.existsSync(file)) throw new Error(`找不到配置文件：${file}`);
-  const parsed = parse(fs.readFileSync(file, 'utf8'));
-  if (!parsed || !parsed.servers) throw new Error(`配置缺少 servers 对象：${file}`);
+function loadRawConfig(file) {
+  const configFile = resolveConfigFile(file);
+  if (!fs.existsSync(configFile)) throw new Error(`找不到配置文件：${configFile}`);
+  const parsed = parse(fs.readFileSync(configFile, 'utf8'));
+  if (!parsed || !parsed.servers) throw new Error(`配置缺少 servers 对象：${configFile}`);
   return parsed;
 }
 
 /** 配置文件不存在时返回 null，内置目标照常解析，缺凭据的报错留给连接阶段。 */
-function readServerBlocks(file = CONFIG_FILE) {
-  if (!fs.existsSync(file)) return null;
-  return loadRawConfig(file).servers;
+function readServerBlocks(file) {
+  const configFile = resolveConfigFile(file);
+  if (!fs.existsSync(configFile)) return null;
+  return loadRawConfig(configFile).servers;
 }
 
 function mergeTargetConfig(target, builtin, block = {}) {
@@ -57,7 +108,7 @@ function mergeTargetConfig(target, builtin, block = {}) {
 }
 
 /** 目标 = 内置默认值 + .screeps.yml 同名服务器块的覆盖；yml 里新增的服务器块也能直接当目标用。 */
-function targetConfig(target = 'main', file = CONFIG_FILE) {
+function targetConfig(target = 'main', file) {
   const builtin = TARGETS[target];
   const servers = readServerBlocks(file);
   const block = servers?.[builtin?.server || target];
@@ -68,7 +119,7 @@ function targetConfig(target = 'main', file = CONFIG_FILE) {
   return mergeTargetConfig(target, builtin, block || {});
 }
 
-function resolveTarget({target = 'main', shard} = {}, file = CONFIG_FILE) {
+function resolveTarget({target = 'main', shard} = {}, file) {
   const config = targetConfig(target, file);
   const resolvedShard = shard || config.defaultShard;
   if (!config.shards.includes(resolvedShard)) throw new Error(`${target} 不支持分片 ${resolvedShard}。可选：${config.shards.join(', ')}`);
@@ -76,7 +127,7 @@ function resolveTarget({target = 'main', shard} = {}, file = CONFIG_FILE) {
 }
 
 /** 解析单个或多个分片：支持 `allShards: true`、`shard: 'all'` 或逗号分隔 `shard2,shard3,shardX`。 */
-function resolveShards({target = 'main', shard, allShards} = {}, file = CONFIG_FILE) {
+function resolveShards({target = 'main', shard, allShards} = {}, file) {
   const config = targetConfig(target, file);
   if (allShards || shard === 'all') {
     return {target, config, shards: [...config.shards]};
@@ -109,7 +160,7 @@ function resolveShards({target = 'main', shard, allShards} = {}, file = CONFIG_F
  *
  * account 省略 → 用服务器块自身的 token；给出 → 用 accounts[account].token。
  */
-function resolveServerConfig(target, account, file = CONFIG_FILE) {
+function resolveServerConfig(target, account, file) {
   const parsed = loadRawConfig(file);
   const config = targetConfig(target, file);
   const serverName = config.server;
@@ -160,6 +211,7 @@ function patchSeasonHistory(api) {
 async function openClient(target = 'main', account) {
   const config = resolveServerConfig(target, account);
   const api = new ScreepsHttpClient(config);
+  patchLanCompat(api);
   patchSeasonHistory(api);
   // 私服账密配置：构造函数不会自动登录，显式走一遍 signin 换取会话 token。
   if (!config.server.token && config.server.email && config.server.password) {
@@ -419,4 +471,4 @@ async function readSummary(options = {}) {
   return {target, server: config.server, app: config.app, shard, codeBranch, account: accountSummary(account), gameTime: time?.time, rooms: rooms?.shards?.[shard] || [], shardInfo: shards?.shards?.find(item => item.name === shard) || null, codeModules: Object.keys(code?.modules || {})};
 }
 
-module.exports = {TARGETS, accountSummary, context, gclProgress, objectSummary, openClient, patchSeasonHistory, readSummary, resolveServerConfig, resolveShards, resolveTarget, targetConfig};
+module.exports = {TARGETS, accountSummary, context, gclProgress, objectSummary, openClient, patchLanCompat, patchSeasonHistory, readSummary, resolveConfigFile, resolveServerConfig, resolveShards, resolveTarget, targetConfig};

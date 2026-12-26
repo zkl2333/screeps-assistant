@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {gclProgress, objectSummary, patchSeasonHistory, resolveServerConfig, resolveShards, resolveTarget} = require('../src/api/client');
+const {gclProgress, objectSummary, patchSeasonHistory, resolveConfigFile, resolveServerConfig, resolveShards, resolveTarget} = require('../src/api/client');
 
 // 内置目标不依赖本机 .screeps.yml：传一个不存在的配置路径。
 const NO_CONFIG = path.join(os.tmpdir(), `screeps-assistant-no-config-${process.pid}.yml`);
@@ -292,5 +292,51 @@ assert.equal(facilityRoom.controller.safeMode, 2000);
     patchSeasonHistory(untouched);
     assert.equal(untouched.history, originalSeasonHistory);
   }
+
+  // worktree .screeps.yml 查找：显式传 file 严格按入参不回退；本地存在优先本地；worktree 缺失时回退主仓库根目录。
+  {
+    let gitCalled = 0;
+    const mockGit = () => {
+      gitCalled += 1;
+      return '/repo/main/.git\n';
+    };
+
+    // 显式传参：即使不存在也绝不回退或调 git
+    assert.equal(resolveConfigFile('/explicit/missing.yml', {
+      repoRoot: '/repo/worktree',
+      existsSync: p => p === '/repo/main/.screeps.yml',
+      execFileSync: mockGit,
+    }), '/explicit/missing.yml');
+    assert.equal(gitCalled, 0);
+
+    // 本地存在：直接返回本地文件，不调 git
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: p => p === '/repo/worktree/.screeps.yml' || p === '/repo/main/.screeps.yml',
+      execFileSync: mockGit,
+    }), '/repo/worktree/.screeps.yml');
+    assert.equal(gitCalled, 0);
+
+    // worktree 本地缺失、主仓库存在：经 --git-common-dir 回退到主仓库根目录 .screeps.yml
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: p => p === '/repo/main/.screeps.yml',
+      execFileSync: mockGit,
+    }), '/repo/main/.screeps.yml');
+    assert.equal(gitCalled, 1);
+
+    // 非 git 目录（git 抛错）或主仓库也缺失：回落到本地路径不抛异常
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: () => false,
+      execFileSync: () => { throw new Error('not a git repo'); },
+    }), '/repo/worktree/.screeps.yml');
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: () => false,
+      execFileSync: mockGit,
+    }), '/repo/worktree/.screeps.yml');
+  }
+
   console.log('客户端基础测试通过');
 })().catch(error => { console.error(error); process.exitCode = 1; });
