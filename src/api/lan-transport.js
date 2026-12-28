@@ -49,15 +49,54 @@ function isUnreachableError(error, seen = new Set()) {
   return false;
 }
 
+const VALID_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\.?$/;
+
 function normalizeHost(rawHost) {
-  const host = String(rawHost || 'localhost').trim();
-  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (rawHost === undefined || rawHost === null) return 'localhost';
+  if (typeof rawHost !== 'string' || /[\u0000-\u001f\u007f]/.test(rawHost)) {
+    throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+  }
+  const trimmed = rawHost.trim();
+  if (!trimmed) {
+    throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+  }
+  let host = trimmed;
+  let bracketed = false;
+  if (host.startsWith('[') || host.endsWith(']')) {
+    if (!(host.startsWith('[') && host.endsWith(']'))) {
+      throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+    }
+    host = host.slice(1, -1);
+    bracketed = true;
+  }
+  if (!host || host.length > 253 || host.startsWith('-') || /[\u0000-\u0020\u007f]/.test(host)) {
+    throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+  }
+  const ipVersion = net.isIP(host);
+  if (ipVersion === 6) return host;
+  if (ipVersion === 4) {
+    if (bracketed) throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+    return host;
+  }
+  const percentIdx = host.indexOf('%');
+  if (percentIdx > 0) {
+    const addr = host.slice(0, percentIdx);
+    const zone = host.slice(percentIdx + 1);
+    if (net.isIP(addr) === 6 && /^[A-Za-z0-9._-]+$/.test(zone)) {
+      return host;
+    }
+    throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+  }
+  if (bracketed || !VALID_HOSTNAME_RE.test(host)) {
+    throw new Error('无效目标主机：仅允许合法主机名或 IP 地址');
+  }
+  return host;
 }
 
 function normalizePort(rawPort, defaultPort) {
   const port = Number(rawPort || defaultPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`无效目标端口：${rawPort}`);
+    throw new Error(`无效目标端口：${String(rawPort).slice(0, 32)}`);
   }
   return port;
 }
@@ -93,6 +132,8 @@ class NcSocket extends Duplex {
     this._idleTimer = null;
     this._closingChild = false;
     this._writeEnded = false;
+    this._remoteEnded = false;
+    this._lastError = null;
     this._stderr = '';
     this._killTimer = null;
     this._spawned = false;
@@ -133,11 +174,12 @@ class NcSocket extends Duplex {
     });
 
     child.stdout.on('end', () => {
+      this._remoteEnded = true;
       if (!this.destroyed && !this.readableEnded) {
         this.push(null);
       }
-      // 对端已关闭读取流：若写侧已结束或 allowHalfOpen 为 false，收尾退出子进程并触发 close。
-      if (this._writeEnded && child.stdin && !child.stdin.destroyed) {
+      // 对端已关闭读取流：关闭 nc 的 stdin 避免子进程悬挂（allowHalfOpen 为 false，不再继续写）。
+      if (child.stdin && !child.stdin.destroyed) {
         try {
           child.stdin.end();
         } catch {
@@ -226,7 +268,7 @@ class NcSocket extends Duplex {
   _final(callback) {
     this._writeEnded = true;
     // 仅当可读侧已结束时才关闭 nc 的 stdin，避免 macOS BSD nc 在收到响应前提前退出。
-    if (this.readableEnded && this._child?.stdin && !this._child.stdin.destroyed) {
+    if ((this._remoteEnded || this.readableEnded) && this._child?.stdin && !this._child.stdin.destroyed) {
       try {
         this._child.stdin.end();
       } catch {
@@ -237,6 +279,7 @@ class NcSocket extends Duplex {
   }
 
   _destroy(err, callback) {
+    if (err && !this._lastError) this._lastError = err;
     this._closingChild = true;
     this.connecting = false;
     this._clearIdleTimer();
@@ -362,42 +405,85 @@ function openNcConnection({host, port, secure, options, ncPath, spawnImpl, conne
   if (tlsOptions.servername === undefined) {
     tlsOptions.servername = net.isIP(cleanHost) ? '' : cleanHost;
   }
-  const tlsSocket = connectTls(tlsOptions);
+  let tlsSocket;
+  try {
+    tlsSocket = connectTls(tlsOptions);
+  } catch (error) {
+    ncSocket.destroy();
+    throw error;
+  }
   tlsSocket[kLanFallback] = true;
   tlsSocket._lanNcSocket = ncSocket;
   tlsSocket.once('close', () => {
     if (!ncSocket.destroyed) ncSocket.destroy();
+  });
+  ncSocket.once('close', () => {
+    if (!tlsSocket.destroyed) tlsSocket.destroy();
   });
   return tlsSocket;
 }
 
 function waitForNcSpawn(socket, callback, signal) {
   const baseSocket = socket instanceof NcSocket ? socket : socket._lanNcSocket;
-  if (!(baseSocket instanceof NcSocket) || baseSocket._spawned || baseSocket.destroyed) {
+  const destroyQuietly = target => {
+    if (!target || target.destroyed) return;
+    target.on('error', () => {});
+    target.destroy();
+  };
+  if (signal?.aborted) {
+    destroyQuietly(socket);
+    destroyQuietly(baseSocket);
+    callback(signal.reason || Object.assign(new Error('The operation was aborted'), {name: 'AbortError'}));
+    return;
+  }
+  if (!(baseSocket instanceof NcSocket) || baseSocket._spawned) {
     callback(null, socket);
     return;
   }
+  if (baseSocket.destroyed) {
+    destroyQuietly(socket);
+    callback(baseSocket._lastError || Object.assign(new Error('nc 连接在建立前已关闭'), {code: 'ECONNRESET'}));
+    return;
+  }
+
+  let settled = false;
   const cleanup = () => {
     baseSocket.off('connect', onConnect);
     baseSocket.off('error', onError);
+    baseSocket.off('close', onClose);
     signal?.removeEventListener('abort', onAbort);
   };
   const onConnect = () => {
+    if (settled) return;
+    settled = true;
     cleanup();
     callback(null, socket);
   };
   const onError = err => {
+    if (settled) return;
+    settled = true;
     cleanup();
+    if (socket !== baseSocket) destroyQuietly(socket);
     callback(err);
   };
-  const onAbort = () => {
+  const onClose = () => {
+    if (settled) return;
+    settled = true;
     cleanup();
-    socket.on('error', () => {});
-    socket.destroy();
+    if (socket !== baseSocket) destroyQuietly(socket);
+    callback(baseSocket._lastError || Object.assign(new Error('nc 连接在建立前已关闭'), {code: 'ECONNRESET'}));
+  };
+  const onAbort = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    destroyQuietly(socket);
+    destroyQuietly(baseSocket);
     callback(signal.reason || Object.assign(new Error('The operation was aborted'), {name: 'AbortError'}));
   };
   baseSocket.once('connect', onConnect);
   baseSocket.once('error', onError);
+  baseSocket.once('close', onClose);
   signal?.addEventListener('abort', onAbort, {once: true});
 }
 
@@ -426,8 +512,21 @@ function createLanTransport(deps = {}) {
       return superCreateConnection.call(agent, options, callback);
     }
 
-    const host = normalizeHost(options?.host || options?.hostname || 'localhost');
-    const port = normalizePort(options?.port || options?.defaultPort, secure ? 443 : 80);
+    let host;
+    let port;
+    try {
+      const rawHost = options?.host !== undefined && options?.host !== ''
+        ? options.host
+        : (options?.hostname !== undefined && options?.hostname !== '' ? options.hostname : 'localhost');
+      host = normalizeHost(rawHost);
+      port = normalizePort(options?.port || options?.defaultPort, secure ? 443 : 80);
+    } catch (err) {
+      if (typeof callback === 'function') {
+        callback(err);
+        return undefined;
+      }
+      throw err;
+    }
     const key = hostKey(host, port);
     const ncAvailable = canUseNcBinary(ncPath, {existsSync, hasCustomSpawn});
     const doNative = opts => {
@@ -444,7 +543,13 @@ function createLanTransport(deps = {}) {
     }
 
     if (fallbackHosts.has(key) && ncAvailable) {
-      const sock = openNcConnection({host, port, secure, options, ncPath, spawnImpl, connectTls});
+      let sock;
+      try {
+        sock = openNcConnection({host, port, secure, options, ncPath, spawnImpl, connectTls});
+      } catch (openErr) {
+        callback(openErr);
+        return undefined;
+      }
       waitForNcSpawn(sock, callback, options?.signal);
       return undefined;
     }
@@ -493,7 +598,13 @@ function createLanTransport(deps = {}) {
       }
 
       fallbackHosts.add(key);
-      const sock = openNcConnection({host, port, secure, options, ncPath, spawnImpl, connectTls});
+      let sock;
+      try {
+        sock = openNcConnection({host, port, secure, options, ncPath, spawnImpl, connectTls});
+      } catch (openErr) {
+        callback(openErr);
+        return;
+      }
       waitForNcSpawn(sock, callback, signal);
     };
 
@@ -575,38 +686,74 @@ function patchLanCompat(api, {transport = getSharedLanTransport(), WebSocketImpl
         const baseUrl = this.http.server.url.replace(/^http/, 'ws');
         const wsurl = new URL('socket/websocket', baseUrl);
         const agent = wsurl.protocol === 'wss:' ? transport.httpsAgent : transport.httpAgent;
-        this.ws = new WebSocketImpl(wsurl, {agent});
-        this.ws.on('open', () => {
+        if (this.ws) {
+          const prevWs = this.ws;
+          this.ws = null;
+          try {
+            prevWs.removeAllListeners();
+            prevWs.terminate();
+          } catch {
+            // 忽略旧连接销毁异常
+          }
+        }
+        let settled = false;
+        const ws = new WebSocketImpl(wsurl, {agent});
+        this.ws = ws;
+        const emitErrorSafely = err => {
+          if (this.listenerCount('error') > 0 || settled) {
+            this.emit('error', err);
+          }
+        };
+        ws.on('open', () => {
+          if (this.ws !== ws) return;
           this.__connected = true;
           this.__reconnecting = false;
           if (this.http.appConfig?.wsResubscribe) {
             this.__subQueue.push(...Object.keys(this.__subs));
           }
           this.emit('connected');
+          settled = true;
           resolve(this.auth(this.http.token));
         });
-        this.ws.on('close', () => {
+        ws.on('close', () => {
+          if (this.ws !== ws) return;
           clearInterval(this.keepAliveInter);
           this.__authed = false;
           this.__connected = false;
           this.emit('disconnected');
+          if (!settled) {
+            settled = true;
+            reject(new Error('WebSocket 在握手完成前关闭'));
+            return;
+          }
           if (this.http.appConfig?.wsReconnect) {
             this.reconnect().catch(() => {});
           }
         });
-        this.ws.on('error', err => {
-          this.ws?.terminate();
-          this.emit('error', err);
-          if (!this.connected) {
+        ws.on('error', err => {
+          if (this.ws !== ws) return;
+          ws.terminate();
+          emitErrorSafely(err);
+          if (!settled && !this.connected) {
+            settled = true;
             reject(err);
           }
         });
-        this.ws.on('unexpected-response', (_req, res) => {
+        ws.on('unexpected-response', (_req, res) => {
+          if (this.ws !== ws) return;
+          res?.resume?.();
+          ws.terminate();
           const err = new Error(`WS Unexpected Response: ${res.statusCode} ${res.statusMessage}`);
-          this.emit('error', err);
-          reject(err);
+          emitErrorSafely(err);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
         });
-        this.ws.on('message', data => void this.handleMessage(data));
+        ws.on('message', data => {
+          if (this.ws !== ws) return;
+          void this.handleMessage(data);
+        });
       });
     };
   }
@@ -622,5 +769,7 @@ module.exports = {
   getSharedLanTransport,
   isUnreachableError,
   kLanFallback,
+  normalizeHost,
+  normalizePort,
   patchLanCompat,
 };

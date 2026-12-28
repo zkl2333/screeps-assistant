@@ -83,14 +83,15 @@ async function listShards(options = {}) {
   const {api, account} = await client.context({...options, freshAccount: Boolean(options.cpu)});
   const info = await api.gameShardsInfo();
   if (options.cpu) {
+    const shards = Array.isArray(info?.shards) ? info.shards : [];
     return {
       totalCpu: account?.cpu ?? null,
       cpuShard: account?.cpuShard || {},
-      shards: (info?.shards || []).map(s => ({
-        name: s.name,
-        tick: s.tick,
-        cpuLimit: s.cpuLimit,
-        allocatedCpu: account?.cpuShard?.[s.name] ?? null,
+      shards: shards.map(s => ({
+        name: s?.name ?? null,
+        tick: s?.tick ?? null,
+        cpuLimit: s?.cpuLimit ?? null,
+        allocatedCpu: typeof s?.name === 'string' && s.name ? (account?.cpuShard?.[s.name] ?? null) : null,
       })),
     };
   }
@@ -103,9 +104,9 @@ async function getSummary(options = {}) {
 
 async function listRooms(options = {}) {
   return runAcrossShards(options, async opts => {
-    const {api, account, target, shard} = await client.context(opts);
+    const {api, account, config, target, shard} = await client.context(opts);
     const rooms = await api.userRooms(account._id, shard);
-    return {target, shard, rooms: rooms?.shards?.[shard] || []};
+    return {target, shard, rooms: client.extractUserRooms(rooms, shard, {singleShard: config?.shards?.length === 1})};
   });
 }
 
@@ -262,12 +263,12 @@ const attempt = async call => call();
  * 当前 tick 和分片平均 tick 时长（毫秒），给统计格子换算 tick 用。任何一项读不到就返回 null：统计照常输出，只是没有 tick。
  * at 取两个请求都返回之后的时刻，与读到 gameTime 的那一刻最多差一次往返。
  */
-async function readClock(api, shard) {
+async function readClock(api, shard, {singleShard = false} = {}) {
   const [time, shards] = await Promise.allSettled([attempt(() => api.gameTime(shard)), attempt(() => api.gameShardsInfo())]);
   const at = Date.now();
   if (time.status !== 'fulfilled' || shards.status !== 'fulfilled') return null;
   const gameTime = time.value?.time;
-  const tickMs = shards.value?.shards?.find(item => item.name === shard)?.tick;
+  const tickMs = client.extractShardInfo(shards.value, shard, {singleShard})?.tick;
   if (!Number.isFinite(gameTime) || !Number.isFinite(tickMs) || tickMs <= 0) return null;
   return {gameTime, tickMs, at};
 }
@@ -300,8 +301,8 @@ async function getRoomStats(options = {}) {
   if (!options.room) throw new Error('房间统计需要 room');
   const interval = parseStatsInterval(options.interval);
   const tick = parseTick(options.tick);
-  const {api, target, shard} = await client.context(options);
-  const clock = await readClock(api, shard);
+  const {api, config, target, shard} = await client.context(options);
+  const clock = await readClock(api, shard, {singleShard: config?.shards?.length === 1});
   let result;
   if (tick === undefined) {
     const response = await api.gameRoomOverview(options.room, interval, shard);
@@ -861,12 +862,12 @@ async function getStock(options = {}) {
   const resourceFilter = resourceList.length ? new Set(resourceList) : null;
   const boostsOnly = Boolean(options.boosts);
 
-  const singleShard = async opts => {
-    const {api, account, target, shard} = await client.context(opts);
+  const querySingleShard = async opts => {
+    const {api, account, config, target, shard} = await client.context(opts);
     let roomNames = splitCsv(opts.room);
     if (!roomNames.length) {
       const userRooms = await api.userRooms(account._id, shard);
-      roomNames = userRooms?.shards?.[shard] || [];
+      roomNames = client.extractUserRooms(userRooms, shard, {singleShard: config?.shards?.length === 1});
     }
     const rooms = {};
     const totals = {};
@@ -888,8 +889,8 @@ async function getStock(options = {}) {
     return {target, shard, roomCount: roomNames.length, totals: sortedTotals, rooms};
   };
 
-  if (!isMultiShardOptions(options)) return singleShard(options);
-  const multi = await runAcrossShards(options, singleShard);
+  if (!isMultiShardOptions(options)) return querySingleShard(options);
+  const multi = await runAcrossShards(options, querySingleShard);
   const grandTotals = {};
   for (const shardRes of Object.values(multi.shards || {})) {
     for (const [res, amt] of Object.entries(shardRes?.totals || {})) {
@@ -1231,7 +1232,7 @@ async function getStatus(options = {}) {
   // --ping：联网诊断连通性、/api/version、鉴权与 tick 是否推进（不暴露任何凭据）。
   const started = Date.now();
   const diagnostics = {
-    url: serverCfg.server?.url || null,
+    url: client.sanitizeUrl(serverCfg.server?.url) || null,
     authMode: serverCfg.server?.token ? 'token' : (serverCfg.server?.email ? 'email/password' : 'none'),
   };
   try {

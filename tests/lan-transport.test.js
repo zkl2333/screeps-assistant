@@ -314,6 +314,100 @@ async function runTests() {
     await assert.rejects(() => failingSocket.connect(), err => err.code === 'ECONNREFUSED');
     assert.equal(wsRefusedSpawns, 0);
 
+    // 4. 参数安全与资源清理反例：拒绝以 `-` 开头或含控制字符/凭据的非法 host，绝不传给 nc 子进程；TLS 同步失败与 Abort 均清理子进程。
+    {
+      let dangerousSpawns = 0;
+      const trackingSpawn = (...args) => {
+        dangerousSpawns += 1;
+        return spawnNodeBridge(...args);
+      };
+      for (const badHost of ['-e', '-z', '--apple-boundif', '127.0.0.1\n-e', '127.0.0.1\r\n', 'bad host', 'user:secret@127.0.0.1', '', '   ', '[]', 'bad/path']) {
+        assert.throws(
+          () => new NcSocket({host: badHost, port, spawnImpl: trackingSpawn}),
+          err => {
+            assert.match(err.message, /无效目标主机/);
+            assert.doesNotMatch(err.message, /secret/);
+            return true;
+          },
+          `应拒绝非法 host: ${JSON.stringify(badHost)}`,
+        );
+      }
+      assert.equal(dangerousSpawns, 0);
+
+      // 4b. TLS 包装同步抛错时立即销毁已启动的 NcSocket 子进程，不留残留子进程。
+      const tlsFailTransport = createLanTransport({
+        nativeHttpsConnect: failingNativeConnect(() => Object.assign(new Error('host unreachable'), {code: 'EHOSTUNREACH'})),
+        spawn: spawnNodeBridge,
+        connectTls: () => { throw new Error('bad tls options'); },
+      });
+      await assert.rejects(
+        () => new Promise((resolve, reject) => {
+          tlsFailTransport.httpsAgent.createConnection({host: '127.0.0.1', port}, (err, sock) => (err ? reject(err) : resolve(sock)));
+        }),
+        /bad tls options/,
+      );
+      await waitForZeroChildren();
+      tlsFailTransport.destroy();
+
+      // 4c. AbortSignal 取消等待中的 nc 连接时，立即销毁子进程且绝不残留。
+      const abortController = new AbortController();
+      const abortTransport = createLanTransport({
+        nativeHttpConnect: failingNativeConnect(() => Object.assign(new Error('host unreachable'), {code: 'EHOSTUNREACH'})),
+        spawn: (...args) => {
+          const child = spawnNodeBridge(...args);
+          const origOnce = child.once.bind(child);
+          child.once = (event, listener) => {
+            if (event === 'spawn') {
+              // 延后 spawn 就绪事件，稳定覆写“等待 nc 启动期间被 AbortSignal 取消”的时序
+              return origOnce(event, () => {
+                const t = setTimeout(listener, 50);
+                t.unref?.();
+              });
+            }
+            return origOnce(event, listener);
+          };
+          const abortTimer = setTimeout(() => abortController.abort(Object.assign(new Error('aborted by test'), {name: 'AbortError'})), 10);
+          abortTimer.unref?.();
+          return child;
+        },
+      });
+      await assert.rejects(
+        () => new Promise((resolve, reject) => {
+          abortTransport.httpAgent.createConnection({host: '127.0.0.1', port, signal: abortController.signal}, (err, sock) => (err ? reject(err) : resolve(sock)));
+        }),
+        err => err.name === 'AbortError',
+      );
+      await waitForZeroChildren();
+      abortTransport.destroy();
+
+      // 4d. patchLanCompat 清理旧 WS 引用，且在握手阶段收到 unexpected-response / 无 error 监听时不崩溃并释放连接。
+      let terminatedOld = 0;
+      let terminatedNew = 0;
+      let resumedResp = 0;
+      const staleWs = new EventEmitter();
+      staleWs.terminate = () => { terminatedOld += 1; };
+      class MockUnexpectedWs extends EventEmitter {
+        constructor() {
+          super();
+          process.nextTick(() => {
+            this.emit('unexpected-response', {}, {statusCode: 502, statusMessage: 'Bad Gateway', resume: () => { resumedResp += 1; }});
+          });
+        }
+        terminate() { terminatedNew += 1; }
+      }
+      const wsClient = new EventEmitter();
+      wsClient.ws = staleWs;
+      wsClient.__connected = false;
+      Object.defineProperty(wsClient, 'connected', {get() { return this.__connected; }});
+      wsClient.connect = async () => {};
+      wsClient.http = {server: {url: baseURL}, token: 'tok', appConfig: {wsReconnect: false}};
+      patchLanCompat({socket: wsClient, _http: {defaults: {}}}, {transport: fallbackTransport, WebSocketImpl: MockUnexpectedWs});
+      await assert.rejects(() => wsClient.connect(), /WS Unexpected Response: 502 Bad Gateway/);
+      assert.equal(terminatedOld, 1);
+      assert.equal(terminatedNew, 1);
+      assert.equal(resumedResp, 1);
+    }
+
     fallbackTransport.destroy();
     aggTransport.destroy();
     refusedTransport.destroy();

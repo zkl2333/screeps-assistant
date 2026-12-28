@@ -52,6 +52,8 @@ function resolveConfigFile(file, options = {}) {
       cwd: repoRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      windowsHide: true,
     }).trim();
   } catch {
     if (useDefaults) cachedWorktreeConfig = null;
@@ -208,6 +210,65 @@ function patchSeasonHistory(api) {
   return api;
 }
 
+/** 剥离 URL 中的 userinfo（用户名/密码/内嵌凭据），避免在错误消息或诊断输出中泄露。 */
+function sanitizeUrl(rawUrl) {
+  if (rawUrl == null || rawUrl === '') return rawUrl ?? null;
+  const text = String(rawUrl);
+  try {
+    const parsed = new URL(text);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString();
+    }
+    return text;
+  } catch {
+    return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/i, '$1***@');
+  }
+}
+
+/**
+ * 从 api.userRooms 回包提取目标分片的己方房间列表（单一真源）：
+ * - 优先精确匹配 `response.shards[shard]`；
+ * - 仅当 `singleShard === true`（单分片目标如 pserver / season / 单分片自定义私服）时允许回退：
+ *   依次兼容顶层 `response.rooms` 数组，以及 `response.shards` 仅含单个键且值为数组的私服别名形态（如 `privSrv`）；
+ * - 多分片目标（`singleShard === false`）严禁回退，避免空分片串入其他分片房间。
+ */
+function extractUserRooms(response, shard, {singleShard = false} = {}) {
+  const shards = response?.shards;
+  if (shards && typeof shards === 'object' && !Array.isArray(shards) && Object.hasOwn(shards, shard) && Array.isArray(shards[shard])) {
+    return shards[shard];
+  }
+  if (!singleShard) return [];
+  if (Array.isArray(response?.rooms)) return response.rooms;
+  if (shards && typeof shards === 'object' && !Array.isArray(shards)) {
+    const keys = Object.keys(shards);
+    if (keys.length === 1 && Array.isArray(shards[keys[0]])) {
+      return shards[keys[0]];
+    }
+  }
+  return [];
+}
+
+/**
+ * 从 api.gameShardsInfo 回包提取目标分片信息（单一真源）：
+ * - 优先精确匹配 `item.name === shard`；
+ * - 仅当 `singleShard === true` 且仅返回 1 个分片条目（如私服 `name: null` 或单分片别名 `privSrv`）时回退该唯一条目；
+ * - 多分片目标严禁回退，未命中直接返回 null。
+ */
+function extractShardInfo(shardsResponse, shard, {singleShard = false} = {}) {
+  const list = Array.isArray(shardsResponse?.shards) ? shardsResponse.shards : [];
+  const exact = list.find(item => item?.name === shard);
+  if (exact) return exact;
+  if (singleShard && list.length === 1) {
+    const only = list[0];
+    if (only && typeof only === 'object' && (only.name == null || typeof only.name === 'string')) {
+      return only;
+    }
+  }
+  return null;
+}
+
 async function openClient(target = 'main', account) {
   const config = resolveServerConfig(target, account);
   const api = new ScreepsHttpClient(config);
@@ -215,7 +276,7 @@ async function openClient(target = 'main', account) {
   patchSeasonHistory(api);
   // 私服账密配置：构造函数不会自动登录，显式走一遍 signin 换取会话 token。
   if (!config.server.token && config.server.email && config.server.password) {
-    await api.auth(new Error(`无法登录 ${config.server.url}，请检查 email/password 配置`));
+    await api.auth(new Error(`无法登录 ${sanitizeUrl(config.server.url)}，请检查 email/password 配置`));
   }
   return api;
 }
@@ -464,11 +525,43 @@ function objectSummary(objects, userId, {users = {}, gameTime} = {}) {
 }
 
 async function readSummary(options = {}) {
-  const {target, config, shard, api, account} = await context({...options, freshAccount: true});
+  const {target, config, shard, api, account} = await clientExports.context({...options, freshAccount: true});
   // 代码分支可用命令表里的 branch 覆盖（查小号的 default 分支时用）；codeBranch 是旧调用方的写法，一并认。
   const codeBranch = options.branch || options.codeBranch || config.codeBranch;
+  const singleShard = config?.shards?.length === 1;
   const [time, rooms, shards, code] = await Promise.all([api.gameTime(shard), api.userRooms(account._id, shard), api.gameShardsInfo(), api.userCodeGet(codeBranch)]);
-  return {target, server: config.server, app: config.app, shard, codeBranch, account: accountSummary(account), gameTime: time?.time, rooms: rooms?.shards?.[shard] || [], shardInfo: shards?.shards?.find(item => item.name === shard) || null, codeModules: Object.keys(code?.modules || {})};
+  return {
+    target,
+    server: config.server,
+    app: config.app,
+    shard,
+    codeBranch,
+    account: accountSummary(account),
+    gameTime: time?.time,
+    rooms: extractUserRooms(rooms, shard, {singleShard}),
+    shardInfo: extractShardInfo(shards, shard, {singleShard}),
+    codeModules: Object.keys(code?.modules || {}),
+  };
 }
 
-module.exports = {TARGETS, accountSummary, context, gclProgress, objectSummary, openClient, patchLanCompat, patchSeasonHistory, readSummary, resolveConfigFile, resolveServerConfig, resolveShards, resolveTarget, targetConfig};
+const clientExports = {
+  TARGETS,
+  accountSummary,
+  context,
+  extractShardInfo,
+  extractUserRooms,
+  gclProgress,
+  objectSummary,
+  openClient,
+  patchLanCompat,
+  patchSeasonHistory,
+  readSummary,
+  resolveConfigFile,
+  resolveServerConfig,
+  resolveShards,
+  resolveTarget,
+  sanitizeUrl,
+  targetConfig,
+};
+
+module.exports = clientExports;

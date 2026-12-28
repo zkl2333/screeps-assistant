@@ -1165,6 +1165,139 @@ const {applyOutputOptions} = require('../src/cli/output');
         /screeps\.defaul\.to.*超时/,
       );
     }
+
+    // 私服单分片（pserver）房间/库存/时钟兼容 + 多分片（main）防串扰回归
+    {
+      // 1) 多分片防串扰反例：main 查询 shardX，回包带 shard2 与顶层 rooms，listRooms 与 getStock 均必须返回空
+      const mainConfig = {server: 'main', app: 'default', shards: ['shard0', 'shard1', 'shard2', 'shard3', 'shardX'], defaultShard: 'shard2', codeBranch: 'main'};
+      let mainRoomObjectsCalled = 0;
+      client.context = async opts => ({
+        target: 'main',
+        config: mainConfig,
+        shard: opts.shard || 'shardX',
+        account: {_id: 'u1', username: 'tester'},
+        api: {
+          userRooms: async () => ({ok: 1, rooms: ['W1N1'], shards: {shard2: ['W1N1']}}),
+          gameRoomObjects: async () => { mainRoomObjectsCalled += 1; return {objects: []}; },
+        },
+      });
+      const mainShardXRooms = await queries.listRooms({target: 'main', shard: 'shardX'});
+      assert.deepEqual(mainShardXRooms.rooms, []);
+      const mainShardXStock = await queries.getStock({target: 'main', shard: 'shardX'});
+      assert.equal(mainShardXStock.roomCount, 0);
+      assert.deepEqual(mainShardXStock.rooms, {});
+      assert.equal(mainRoomObjectsCalled, 0);
+
+      // 2) 飞牛私服真实回包正例：rooms + shards.privSrv + shards[0].name === null
+      const pserverConfig = {server: 'pserver', app: 'pserver', shards: ['shard0'], defaultShard: 'shard0', codeBranch: 'default'};
+      const pserverGameTime = 50_000;
+      const pserverTickMs = 1524.4;
+      const pserverNow = Date.UTC(2026, 11, 28, 7, 0, 0);
+      const pserverSlot = Math.floor(pserverNow / (8 * 60_000)) + 1;
+      const realNow = Date.now;
+      Date.now = () => pserverNow;
+      try {
+        client.context = async opts => ({
+          target: 'pserver',
+          config: pserverConfig,
+          shard: opts.shard || 'shard0',
+          account: {_id: 'u-priv', username: 'PrivUser', cpu: 50, cpuShard: {shard0: 50}},
+          api: {
+            userRooms: async () => ({ok: 1, rooms: ['W3N6', 'W2N4'], shards: {privSrv: ['W3N6', 'W2N4']}}),
+            gameRoomObjects: async room => ({
+              objects: [
+                {type: 'controller', level: 6, user: 'u-priv'},
+                {type: 'storage', user: 'u-priv', store: {energy: room === 'W3N6' ? 10000 : 20000}},
+              ],
+            }),
+            gameTime: async () => ({ok: 1, time: pserverGameTime}),
+            gameShardsInfo: async () => ({ok: 1, shards: [{cpuLimit: 0, lastTicks: [1524], name: null, rooms: 441, tick: pserverTickMs}]}),
+            gameRoomOverview: async () => ({
+              owner: {username: 'PrivUser'},
+              stats: {
+                energyHarvested: [
+                  {endTime: pserverSlot - 1, value: 800},
+                  {endTime: pserverSlot, value: 300},
+                ],
+              },
+            }),
+          },
+        });
+
+        const pRooms = await queries.listRooms({target: 'pserver'});
+        assert.deepEqual(pRooms.rooms, ['W3N6', 'W2N4']);
+
+        const pStock = await queries.getStock({target: 'pserver'});
+        assert.equal(pStock.roomCount, 2);
+        assert.equal(pStock.totals.energy, 30000);
+        assert.deepEqual(Object.keys(pStock.rooms).sort(), ['W2N4', 'W3N6']);
+
+        const pStats = await queries.getRoomStats({target: 'pserver', room: 'W3N6', tick: pserverGameTime - 5});
+        assert.equal(pStats.gameTime, pserverGameTime);
+        assert.equal(pStats.tickMs, Math.round(pserverTickMs));
+        assert.equal(pStats.stats.energyHarvested.series.length, 1);
+
+        // listShards --cpu 在 name: null 时空安全且不把 null 转成 cpuShard["null"]
+        const pShardsCpu = await queries.listShards({target: 'pserver', cpu: true});
+        assert.equal(pShardsCpu.shards.length, 1);
+        assert.equal(pShardsCpu.shards[0].name, null);
+        assert.equal(pShardsCpu.shards[0].allocatedCpu, null);
+      } finally {
+        Date.now = realNow;
+      }
+
+      // 3) 私服空房与异常 gameShardsInfo 边界反例：优雅返回 [] / 无 clock，不抛未捕获异常
+      for (const emptyRoomsPayload of [{ok: 1, rooms: [], shards: {}}, {ok: 1}]) {
+        client.context = async () => ({
+          target: 'pserver',
+          config: pserverConfig,
+          shard: 'shard0',
+          account: {_id: 'u-priv', username: 'PrivUser'},
+          api: {
+            userRooms: async () => emptyRoomsPayload,
+            gameTime: async () => ({ok: 1, time: 1000}),
+            gameShardsInfo: async () => ({ok: 1, shards: []}),
+            gameRoomOverview: async () => ({owner: null, stats: {energyHarvested: []}}),
+          },
+        });
+        assert.deepEqual((await queries.listRooms({target: 'pserver'})).rooms, []);
+        assert.equal((await queries.getStock({target: 'pserver'})).roomCount, 0);
+        const noClockStats = await queries.getRoomStats({target: 'pserver', room: 'W3N6'});
+        assert.equal('tickMs' in noClockStats, false);
+      }
+
+      client.context = async () => ({
+        target: 'pserver',
+        config: pserverConfig,
+        shard: 'shard0',
+        account: {_id: 'u-priv', username: 'PrivUser'},
+        api: {
+          gameTime: async () => ({ok: 1, time: 1000}),
+          gameShardsInfo: async () => { throw new Error('shards unavailable'); },
+          gameRoomOverview: async () => ({owner: null, stats: {}}),
+        },
+      });
+      const errClockStats = await queries.getRoomStats({target: 'pserver', room: 'W3N6'});
+      assert.equal('tickMs' in errClockStats, false);
+
+      // 4) getStatus --ping 脱敏 URL 中的 userinfo 凭据
+      const origOpen = client.openClient;
+      const origResolveServer = client.resolveServerConfig;
+      client.resolveServerConfig = () => ({server: {url: 'http://admin:my-secret-pass@192.168.1.9:21025/', token: 'tok'}});
+      client.openClient = async () => ({
+        version: async () => ({protocol: 14}),
+        authMe: async () => ({_id: 'u1', username: 'BotUser'}),
+        gameTime: async () => ({time: 10}),
+      });
+      try {
+        const statusRes = await queries.getStatus({target: 'pserver', ping: true, pingWaitMs: 0});
+        assert.equal(statusRes.diagnostics.url, 'http://192.168.1.9:21025/');
+        assert.doesNotMatch(JSON.stringify(statusRes), /my-secret-pass/);
+      } finally {
+        client.openClient = origOpen;
+        client.resolveServerConfig = origResolveServer;
+      }
+    }
   } finally {
     client.context = originalContext;
     client.resolveTarget = originalResolveTarget;
