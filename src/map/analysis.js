@@ -65,7 +65,7 @@ function terrainAscii(terrain) {
   return grid.map(row => row.join('')).join('\n');
 }
 
-const ROOM_ASCII_LEGEND = 'S=Spawn T=Tower R=Rampart W=Wall C=Controller B=Storage X=Terminal L=Lab F=Factory e=Extension ,=Road $=Source M=Mineral O=Portal +=Site c=己方Creep E=敌方Creep P=PowerCreep';
+const ROOM_ASCII_LEGEND = 'S=Spawn T=Tower R=Rampart W=Wall C=Controller B=Storage X=Terminal L=Lab F=Factory e=Extension ,=Road $=Source M=Mineral O=Portal +=Site n=TerminalNode r=TerminalNode废墟 %=PowerBank d=Deposit c=己方Creep E=敌方Creep P=PowerCreep';
 
 const OBJECT_SYMBOL_PRIORITY = {
   road: [1, ','],
@@ -75,9 +75,12 @@ const OBJECT_SYMBOL_PRIORITY = {
   source: [5, '$'],
   mineral: [5, 'M'],
   portal: [5, 'O'],
+  powerBank: [5, '%'],
+  deposit: [5, 'd'],
   controller: [6, 'C'],
   storage: [6, 'B'],
   terminal: [6, 'X'],
+  terminalNode: [6, 'n'],
   lab: [6, 'L'],
   factory: [6, 'F'],
   extension: [6, 'e'],
@@ -90,6 +93,35 @@ const OBJECT_SYMBOL_PRIORITY = {
   spawn: [8, 'S'],
   constructionSite: [9, '+'],
 };
+
+function isTerminalNodeRuin(object) {
+  return object?.type === 'ruin' && (object.structure?.type === 'terminalNode' || object.structure?.structureType === 'terminalNode');
+}
+
+function normalizeTerminalNode(item) {
+  if (!item) return null;
+  if (isTerminalNodeRuin(item)) {
+    return {
+      state: 'ruin',
+      x: item.x,
+      y: item.y,
+      hits: item.structure?.hits ?? 0,
+      hitsMax: item.structure?.hitsMax ?? 0,
+      active: false,
+      destroyTime: item.destroyTime ?? null,
+      decayTime: item.decayTime ?? null,
+    };
+  }
+  const active = Boolean(item.active);
+  return {
+    state: active ? 'active' : 'recharging',
+    x: item.x,
+    y: item.y,
+    hits: item.hits ?? 0,
+    hitsMax: item.hitsMax ?? 0,
+    active,
+  };
+}
 
 /** 把地形与房间对象叠加渲染为 50x50 ASCII 战局图。 */
 function roomAscii(terrain, objects = [], userId) {
@@ -116,6 +148,10 @@ function roomAscii(terrain, objects = [], userId) {
       paint(item.x, item.y, 12, 'P');
       continue;
     }
+    if (isTerminalNodeRuin(item)) {
+      paint(item.x, item.y, 2, 'r');
+      continue;
+    }
     const spec = OBJECT_SYMBOL_PRIORITY[item.type];
     if (spec) paint(item.x, item.y, spec[0], spec[1]);
   }
@@ -132,9 +168,10 @@ function featureMap(version = {}) {
   for (const feature of features) {
     for (const [type, name] of Object.entries(feature?.resourceTypeNames || {})) resources[type] = name;
   }
+  const seasonFeatures = [...names].filter(name => name.startsWith('season'));
   return {
-    season: names.has('season-world') || names.has('season11') || Boolean(version.serverData?.season),
-    seasonFeatures: [...names].filter(name => name.startsWith('season')),
+    season: names.has('season-world') || seasonFeatures.length > 0 || Boolean(version.serverData?.season),
+    seasonFeatures,
     customObjectTypes: Object.keys(custom),
     resourceTypeNames: resources,
     hasReactor: Boolean(custom.reactor),
@@ -150,18 +187,25 @@ function classifyObjects(objects = [], capabilities = {}) {
     minerals: [],
     seasonResources: [],
     reactors: [],
+    terminalNodes: [],
+    powerBanks: [],
+    deposits: [],
     keeperLairs: [],
     invaderCores: [],
     other: [],
   };
   const resourceTypes = new Set(Object.keys(capabilities.resourceTypeNames || {}));
   for (const object of objects) {
+    if (!object) continue;
     if (object.type === 'controller') result.controller.push(object);
     else if (object.type === 'source') result.sources.push(object);
     else if (object.type === 'mineral') {
       result.minerals.push(object);
       if (resourceTypes.has(object.mineralType)) result.seasonResources.push(object);
     } else if (object.type === 'reactor' || object.structureType === 'reactor') result.reactors.push(object);
+    else if (object.type === 'terminalNode' || isTerminalNodeRuin(object)) result.terminalNodes.push(object);
+    else if (object.type === 'powerBank') result.powerBanks.push(object);
+    else if (object.type === 'deposit') result.deposits.push(object);
     else if (object.type === 'keeperLair') result.keeperLairs.push(object);
     else if (object.type === 'invaderCore') result.invaderCores.push(object);
     else result.other.push(object);
@@ -174,6 +218,7 @@ function summarizeRoom({room, status, terrain, objects, version}) {
   const capabilities = featureMap(version);
   const classified = classifyObjects(objects, capabilities);
   const seasonResourceAmount = classified.seasonResources.reduce((sum, item) => sum + (item.mineralAmount || 0), 0);
+  const terminalNodeRaw = classified.terminalNodes.find(item => item.type === 'terminalNode') || classified.terminalNodes[0] || null;
   return {
     room,
     status: status?.room?.status || status?.status || null,
@@ -185,6 +230,27 @@ function summarizeRoom({room, status, terrain, objects, version}) {
     seasonResources: classified.seasonResources.map(item => ({type: item.mineralType, amount: item.mineralAmount || 0, x: item.x, y: item.y})),
     seasonResourceAmount,
     reactors: classified.reactors.map(item => ({x: item.x, y: item.y, owner: item.user || item.owner || null, store: item.store || {}, launchTime: item.launchTime || null})),
+    terminalNode: normalizeTerminalNode(terminalNodeRaw),
+    powerBanks: classified.powerBanks.map(item => ({
+      x: item.x,
+      y: item.y,
+      power: item.power ?? 0,
+      hits: item.hits ?? 0,
+      hitsMax: item.hitsMax ?? 0,
+      decayTime: item.decayTime ?? null,
+    })),
+    deposits: classified.deposits.map(item => {
+      const harvested = item.harvested ?? 0;
+      return {
+        x: item.x,
+        y: item.y,
+        depositType: item.depositType || null,
+        harvested,
+        lastCooldown: item.lastCooldown ?? (harvested > 0 ? Math.ceil(0.001 * Math.pow(harvested, 1.2)) : 0),
+        cooldownTime: item.cooldownTime ?? null,
+        decayTime: item.decayTime ?? null,
+      };
+    }),
     keeperLairs: classified.keeperLairs.length,
     invaderCores: classified.invaderCores.length,
     capabilities,
@@ -194,11 +260,17 @@ function summarizeRoom({room, status, terrain, objects, version}) {
 /** 聚合一批房间的扫描结果，给出范围级的总数统计。results 元素为 {ok, value|error}。 */
 function summarizeResults(results) {
   const successful = results.filter(item => item.ok).map(item => item.value);
+  const terminalNodes = {active: 0, recharging: 0, ruin: 0};
+  for (const room of successful) {
+    const state = room.terminalNode?.state;
+    if (state && Object.hasOwn(terminalNodes, state)) terminalNodes[state] += 1;
+  }
   return {
     rooms: successful.length,
     failed: results.length - successful.length,
     controllers: successful.filter(room => room.controller).length,
     reactors: successful.reduce((sum, room) => sum + room.reactors.length, 0),
+    terminalNodes,
     seasonResourceAmount: successful.reduce((sum, room) => sum + room.seasonResourceAmount, 0),
     terrain: successful.reduce((sum, room) => ({wall: sum.wall + room.terrain.wall, swamp: sum.swamp + room.terrain.swamp, plain: sum.plain + room.terrain.plain}), {wall: 0, swamp: 0, plain: 0}),
   };
@@ -211,6 +283,7 @@ function rankRooms(results = []) {
     const t = room.terrain || {plain: 0, swamp: 0, wall: 0};
     const plainRatio = t.plain / 2500;
     const swampRatio = t.swamp / 2500;
+    const mineral = room.mineral ?? room.minerals?.[0]?.type ?? null;
     let score = 0;
     if (room.sources >= 2) score += 40;
     else if (room.sources === 1) score += 15;
@@ -218,14 +291,14 @@ function rankRooms(results = []) {
     if (room.status === 'normal') score += 10;
     score += Math.round(plainRatio * 30);
     score -= Math.round(swampRatio * 20);
-    if (room.mineral === 'X') score += 10;
-    else if (room.mineral) score += 5;
+    if (mineral === 'X') score += 10;
+    else if (mineral) score += 5;
     if (room.reactors?.length) score += 10;
     return {
       room: room.room,
       score,
       sources: room.sources,
-      mineral: room.mineral,
+      mineral,
       controller: room.controller,
       status: room.status,
       plainPct: Math.round(plainRatio * 1000) / 10,

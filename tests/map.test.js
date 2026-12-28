@@ -14,6 +14,7 @@ const {
   terrainAscii,
   terrainSummary,
 } = require('../src/map/analysis');
+const {objectSummary} = require('../src/api/client');
 const {collectRooms, mapLimit, parseCacheTtl, parseConcurrency, readTerrainCache, writeTerrainCache} = require('../src/map/query');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -98,7 +99,238 @@ const ranked = rankRooms([
 ]);
 assert.equal(ranked.length, 2);
 assert.equal(ranked[0].room, 'W2N2');
+assert.equal(ranked[0].mineral, 'X');
 assert.ok(ranked[0].score > ranked[1].score);
+
+// 真实链路：summarizeRoom 输出（minerals 数组，无顶层 mineral）喂给 rankRooms，X 矿(+10) 与 H 矿(+5) 计分必须生效
+const realXRoom = summarizeRoom({
+  room: 'E1N1',
+  status: {room: {status: 'normal'}},
+  terrain: [],
+  objects: [
+    {type: 'controller', x: 10, y: 10, level: 0},
+    {type: 'source', x: 5, y: 5},
+    {type: 'source', x: 40, y: 40},
+    {type: 'mineral', mineralType: 'X', mineralAmount: 50000, x: 20, y: 20},
+  ],
+  version: {},
+});
+const realHRoom = summarizeRoom({
+  room: 'E2N1',
+  status: {room: {status: 'normal'}},
+  terrain: [],
+  objects: [
+    {type: 'controller', x: 10, y: 10, level: 0},
+    {type: 'source', x: 5, y: 5},
+    {type: 'source', x: 40, y: 40},
+    {type: 'mineral', mineralType: 'H', mineralAmount: 50000, x: 20, y: 20},
+  ],
+  version: {},
+});
+const realNoMineralRoom = summarizeRoom({
+  room: 'E3N1',
+  status: {room: {status: 'normal'}},
+  terrain: [],
+  objects: [
+    {type: 'controller', x: 10, y: 10, level: 0},
+    {type: 'source', x: 5, y: 5},
+    {type: 'source', x: 40, y: 40},
+  ],
+  version: {},
+});
+const realRanked = rankRooms([
+  {ok: true, value: realNoMineralRoom},
+  {ok: true, value: realHRoom},
+  {ok: true, value: realXRoom},
+]);
+assert.equal(realRanked[0].room, 'E1N1');
+assert.equal(realRanked[0].mineral, 'X');
+assert.equal(realRanked[1].room, 'E2N1');
+assert.equal(realRanked[1].mineral, 'H');
+assert.equal(realRanked[2].room, 'E3N1');
+assert.equal(realRanked[2].mineral, null);
+assert.equal(realRanked[0].score - realRanked[2].score, 10);
+assert.equal(realRanked[1].score - realRanked[2].score, 5);
+
+// Season 12 能力识别（不硬编码 season11）与 terminalNode 四态 / powerBank / deposit
+const s12Cap = featureMap({
+  serverData: {
+    features: [{name: 'season12', version: 1}, {name: 'season-world', version: 1}],
+    customObjectTypes: {},
+  },
+});
+assert.equal(s12Cap.season, true);
+assert.deepEqual(s12Cap.seasonFeatures.sort(), ['season-world', 'season12']);
+assert.equal(featureMap({features: [{name: 'season13', version: 1}]}).season, true);
+
+const s12ActiveRoom = summarizeRoom({
+  room: 'E10N10',
+  status: {status: 'normal'},
+  terrain: [],
+  objects: [
+    {type: 'terminalNode', x: 25, y: 25, hits: 2000000, hitsMax: 2000000, active: true},
+    {type: 'powerBank', x: 10, y: 12, power: 4000, hits: 1500000, hitsMax: 2000000, decayTime: 589000},
+    {type: 'deposit', x: 30, y: 31, depositType: 'metal', harvested: 1000, cooldownTime: 586000, decayTime: 600000},
+  ],
+  version: {serverData: {features: [{name: 'season12', version: 1}]}},
+});
+assert.deepEqual(s12ActiveRoom.terminalNode, {
+  state: 'active', x: 25, y: 25, hits: 2000000, hitsMax: 2000000, active: true,
+});
+assert.deepEqual(s12ActiveRoom.powerBanks, [
+  {x: 10, y: 12, power: 4000, hits: 1500000, hitsMax: 2000000, decayTime: 589000},
+]);
+assert.deepEqual(s12ActiveRoom.deposits, [
+  {x: 30, y: 31, depositType: 'metal', harvested: 1000, lastCooldown: Math.ceil(0.001 * Math.pow(1000, 1.2)), cooldownTime: 586000, decayTime: 600000},
+]);
+
+const s12RechargingRoom = summarizeRoom({
+  room: 'E11N10',
+  status: {status: 'normal'},
+  terrain: [],
+  objects: [{type: 'terminalNode', x: 20, y: 20, hits: 82400, hitsMax: 2000000, active: false}],
+  version: {serverData: {features: [{name: 'season12', version: 1}]}},
+});
+assert.deepEqual(s12RechargingRoom.terminalNode, {
+  state: 'recharging', x: 20, y: 20, hits: 82400, hitsMax: 2000000, active: false,
+});
+
+const s12RuinRoom = summarizeRoom({
+  room: 'E12N10',
+  status: {status: 'normal'},
+  terrain: [],
+  objects: [
+    {type: 'ruin', x: 15, y: 15, structure: {id: 'sp1', type: 'spawn', hits: 0, hitsMax: 5000}, destroyTime: 585700, decayTime: 586200, store: {energy: 100}},
+    {type: 'ruin', x: 22, y: 22, structure: {id: 'tn1', type: 'terminalNode', hits: 0, hitsMax: 2000000}, destroyTime: 585801, decayTime: 586301, store: {}},
+  ],
+  version: {serverData: {features: [{name: 'season12', version: 1}]}},
+});
+assert.deepEqual(s12RuinRoom.terminalNode, {
+  state: 'ruin', x: 22, y: 22, hits: 0, hitsMax: 2000000, active: false, destroyTime: 585801, decayTime: 586301,
+});
+assert.equal(realNoMineralRoom.terminalNode, null);
+
+const s12Aggregated = summarizeResults([
+  {ok: true, value: s12ActiveRoom},
+  {ok: true, value: s12RechargingRoom},
+  {ok: true, value: s12RuinRoom},
+  {ok: true, value: realNoMineralRoom},
+]);
+assert.deepEqual(s12Aggregated.terminalNodes, {active: 1, recharging: 1, ruin: 1});
+
+// ASCII 图例与 S12 / 过道符号（不覆盖 creep/spawn/tower）
+const s12Ascii = roomAscii([], [
+  {type: 'terminalNode', x: 0, y: 0, active: true},
+  {type: 'powerBank', x: 1, y: 0},
+  {type: 'deposit', x: 2, y: 0},
+  {type: 'ruin', x: 3, y: 0, structure: {type: 'terminalNode'}},
+  {type: 'ruin', x: 4, y: 0, structure: {type: 'terminalNode'}},
+  {type: 'spawn', x: 4, y: 0, user: 'me'},
+  {type: 'ruin', x: 5, y: 0, structure: {type: 'terminalNode'}},
+  {type: 'tower', x: 5, y: 0, user: 'me'},
+  {type: 'terminalNode', x: 6, y: 0, active: true},
+  {type: 'creep', x: 6, y: 0, user: 'me'},
+], 'me');
+assert.equal(s12Ascii.split('\n')[0].slice(0, 7), 'n%drSTc');
+
+// 逆向反例 1：gameTime 缺失或已超过 decayTime / nextRegenerationTime / cooldownTime，不得算出 NaN 或负数
+const noTimeSummary = objectSummary([
+  {type: 'ruin', x: 22, y: 22, structure: {id: 'tn1', type: 'terminalNode', hits: 0, hitsMax: 2000000}, decayTime: 586301, store: {}},
+  {type: 'powerBank', x: 10, y: 12, power: 3000, hits: 500000, hitsMax: 2000000, decayTime: 589000},
+  {type: 'deposit', x: 30, y: 31, depositType: 'biomass', harvested: 0, cooldownTime: 586000, decayTime: 600000},
+  {type: 'mineral', mineralType: 'U', mineralAmount: 0, density: 3, nextRegenerationTime: 610000},
+], 'me');
+assert.equal(noTimeSummary.terminalNode.state, 'ruin');
+assert.equal(noTimeSummary.terminalNode.ticksToDecay, undefined);
+assert.equal(noTimeSummary.powerBanks[0].ticksToDecay, undefined);
+assert.equal(noTimeSummary.deposits[0].cooldown, undefined);
+assert.equal(noTimeSummary.deposits[0].ticksToDecay, undefined);
+assert.equal(noTimeSummary.deposits[0].lastCooldown, 0);
+assert.equal(noTimeSummary.mineral.density, 3);
+assert.equal(noTimeSummary.mineral.ticksToRegeneration, undefined);
+assert.equal(Number.isNaN(noTimeSummary.mineral.ticksToRegeneration), false);
+
+const pastTimeSummary = objectSummary([
+  {type: 'ruin', x: 22, y: 22, structure: {id: 'tn1', type: 'terminalNode', hits: 0, hitsMax: 2000000}, decayTime: 500, store: {}},
+  {type: 'powerBank', x: 10, y: 12, power: 3000, hits: 500000, hitsMax: 2000000, decayTime: 900},
+  {type: 'deposit', x: 30, y: 31, depositType: 'silicon', harvested: 100, cooldownTime: 800, decayTime: 700},
+  {type: 'mineral', mineralType: 'K', mineralAmount: 0, density: 2, nextRegenerationTime: 600},
+], 'me', {gameTime: 1000});
+assert.equal(pastTimeSummary.terminalNode.ticksToDecay, 0);
+assert.equal(pastTimeSummary.powerBanks[0].ticksToDecay, 0);
+assert.equal(pastTimeSummary.deposits[0].cooldown, 0);
+assert.equal(pastTimeSummary.deposits[0].ticksToDecay, 0);
+assert.equal(pastTimeSummary.deposits[0].lastCooldown, Math.ceil(0.001 * Math.pow(100, 1.2)));
+assert.equal(pastTimeSummary.mineral.ticksToRegeneration, 0);
+
+// 逆向反例 2：普通 spawn 废墟与 terminalNode 废墟并存，不得误识别且资源汇总不漏算不崩溃
+const spawnRuinOnly = objectSummary([
+  {type: 'ruin', x: 5, y: 5, structure: {id: 's1', type: 'spawn', hits: 0, hitsMax: 5000}, decayTime: 1500, store: {energy: 250, H: 10}},
+], 'me', {gameTime: 1000});
+assert.equal(spawnRuinOnly.terminalNode, null);
+assert.equal(spawnRuinOnly.ruins, 1);
+assert.deepEqual(spawnRuinOnly.ruinStore, {energy: 250, H: 10});
+
+const mixedRuinRoom = objectSummary([
+  {type: 'ruin', x: 5, y: 5, structure: {id: 's1', type: 'spawn', hits: 0, hitsMax: 5000}, decayTime: 1500, store: {energy: 250}},
+  {type: 'ruin', x: 22, y: 22, structure: {id: 'tn1', type: 'terminalNode', hits: 0, hitsMax: 2000000}, decayTime: 1400, store: {O: 50, energy: 0}},
+  {type: 'ruin', x: 23, y: 23, structure: {id: 'ext1', type: 'extension'}},
+], 'me', {gameTime: 1000});
+assert.deepEqual(mixedRuinRoom.terminalNode, {
+  state: 'ruin', x: 22, y: 22, hits: 0, hitsMax: 2000000, active: false, ticksToDecay: 400,
+});
+assert.equal(mixedRuinRoom.ruins, 3);
+assert.deepEqual(mixedRuinRoom.ruinStore, {energy: 250, O: 50});
+
+// 逆向反例 3：地面同时存在能量掉落与化合物掉落（type=energy 或 type=resource），不得错记成 energy: 0 或 NaN
+const dropsAndDiagnostics = objectSummary([
+  {type: 'energy', resourceType: 'energy', energy: 580},
+  {type: 'energy', resourceType: 'XGH2O', XGH2O: 120},
+  {type: 'resource', resourceType: 'U', amount: 50},
+  {type: 'energy', resourceType: 'energy', energy: 20},
+  {type: 'energy', resourceType: 'Z', Z: 0},
+  {type: 'tombstone', store: {energy: 300, XGH2O: 15, H: 0}},
+  {type: 'tombstone', store: {energy: 100}},
+  {type: 'constructionSite', user: 'me', structureType: 'extension', progress: 1000, progressTotal: 3000},
+  {type: 'constructionSite', user: 'me', structureType: 'extension', progress: 500, progressTotal: 3000},
+  {type: 'constructionSite', user: 'me', structureType: 'rampart', progress: 2, progressTotal: 1},
+  {type: 'constructionSite', user: 'enemy', structureType: 'tower', progress: 0, progressTotal: 5000},
+  {type: 'container', store: {energy: 1000, H: 200}},
+  {type: 'container', user: 'enemy', store: {energy: 500}},
+  {type: 'link', user: 'me', store: {energy: 600}},
+  {type: 'link', user: 'me', store: {energy: 200}},
+  {type: 'link', user: 'enemy', store: {energy: 800}},
+  {type: 'mineral', mineralType: 'O', mineralAmount: 10000, density: 4, nextRegenerationTime: 1500},
+], 'me', {gameTime: 1000});
+assert.deepEqual(dropsAndDiagnostics.droppedResources, {energy: 600, XGH2O: 120, U: 50});
+assert.equal(dropsAndDiagnostics.tombstones, 2);
+assert.deepEqual(dropsAndDiagnostics.tombstoneStore, {energy: 400, XGH2O: 15});
+assert.equal(dropsAndDiagnostics.constructionSites, 3);
+assert.equal(dropsAndDiagnostics.constructionRemainingEnergy, 4500);
+assert.deepEqual(dropsAndDiagnostics.constructionSitesByType, {
+  extension: {count: 2, progress: 1500, progressTotal: 6000, remaining: 4500},
+  rampart: {count: 1, progress: 2, progressTotal: 1, remaining: 0},
+});
+assert.deepEqual(dropsAndDiagnostics.containers, {count: 2, totalEnergy: 1500, totalStore: 1700});
+assert.deepEqual(dropsAndDiagnostics.links, {count: 2, totalEnergy: 800});
+assert.deepEqual(dropsAndDiagnostics.mineral, {type: 'O', amount: 10000, density: 4, ticksToRegeneration: 500});
+
+// 补充：objectSummary 实时态 terminalNode（active / recharging）与 mineral.ticksToRegeneration 回退
+const liveTnActive = objectSummary([
+  {type: 'terminalNode', x: 25, y: 25, hits: 2000000, hitsMax: 2000000, active: true},
+  {type: 'mineral', mineralType: 'X', mineralAmount: 0, ticksToRegeneration: 1234},
+], 'me', {gameTime: 1000});
+assert.deepEqual(liveTnActive.terminalNode, {
+  state: 'active', x: 25, y: 25, hits: 2000000, hitsMax: 2000000, active: true, ticksToDecay: undefined,
+});
+assert.deepEqual(liveTnActive.mineral, {type: 'X', amount: 0, ticksToRegeneration: 1234});
+
+const liveTnRecharging = objectSummary([
+  {type: 'terminalNode', x: 25, y: 25, hits: 82400, hitsMax: 2000000, active: false},
+], 'me', {gameTime: 1000});
+assert.deepEqual(liveTnRecharging.terminalNode, {
+  state: 'recharging', x: 25, y: 25, hits: 82400, hitsMax: 2000000, active: false, ticksToDecay: undefined,
+});
 
 // 范围汇总：失败的房间只计入 failed
 const aggregated = summarizeResults([

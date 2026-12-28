@@ -284,6 +284,18 @@ function objectSummary(objects, userId, {users = {}, gameTime} = {}) {
   const ownLabsList = owned.filter(item => item.type === 'lab');
   const creeps = objects.filter(item => item.type === 'creep');
   const ttlOf = item => (item.ageTime != null && gameTime != null ? item.ageTime - gameTime : undefined);
+  const ticksUntil = time => (
+    time != null && gameTime != null && Number.isFinite(Number(time)) && Number.isFinite(Number(gameTime))
+      ? Math.max(0, Number(time) - Number(gameTime))
+      : undefined
+  );
+  const addStoreInto = (target, store) => {
+    if (!store || typeof store !== 'object') return;
+    for (const [k, v] of Object.entries(store)) {
+      const amount = Number(v);
+      if (Number.isFinite(amount) && amount > 0) target[k] = (target[k] || 0) + amount;
+    }
+  };
   const usernameOf = id => (id == null ? undefined : users[id]?.username);
 
   const energyStructures = objects.filter(item => item.type === 'spawn' || item.type === 'extension');
@@ -311,7 +323,130 @@ function objectSummary(objects, userId, {users = {}, gameTime} = {}) {
     energyCapacity: item.energyCapacity,
   }));
   const mineralObj = objects.find(item => item.type === 'mineral');
-  const mineral = mineralObj ? {type: mineralObj.mineralType, amount: mineralObj.mineralAmount} : null;
+  const mineralTicksToRegen = mineralObj
+    ? (ticksUntil(mineralObj.nextRegenerationTime) ?? mineralObj.ticksToRegeneration)
+    : undefined;
+  const mineral = mineralObj ? {
+    type: mineralObj.mineralType,
+    amount: mineralObj.mineralAmount,
+    ...(mineralObj.density !== undefined ? {density: mineralObj.density} : {}),
+    ...(mineralTicksToRegen !== undefined ? {ticksToRegeneration: mineralTicksToRegen} : {}),
+  } : null;
+
+  const isTerminalNodeRuin = item => (
+    item.type === 'ruin' && (item.structure?.type === 'terminalNode' || item.structure?.structureType === 'terminalNode')
+  );
+  const terminalNodeObj = objects.find(item => item.type === 'terminalNode') || objects.find(isTerminalNodeRuin) || null;
+  let terminalNode = null;
+  if (terminalNodeObj) {
+    if (isTerminalNodeRuin(terminalNodeObj)) {
+      terminalNode = {
+        state: 'ruin',
+        x: terminalNodeObj.x,
+        y: terminalNodeObj.y,
+        hits: terminalNodeObj.structure?.hits ?? 0,
+        hitsMax: terminalNodeObj.structure?.hitsMax ?? 0,
+        active: false,
+        ticksToDecay: ticksUntil(terminalNodeObj.decayTime),
+      };
+    } else {
+      const active = Boolean(terminalNodeObj.active);
+      terminalNode = {
+        state: active ? 'active' : 'recharging',
+        x: terminalNodeObj.x,
+        y: terminalNodeObj.y,
+        hits: terminalNodeObj.hits ?? 0,
+        hitsMax: terminalNodeObj.hitsMax ?? 0,
+        active,
+        ticksToDecay: undefined,
+      };
+    }
+  }
+
+  const powerBanks = objects
+    .filter(item => item.type === 'powerBank')
+    .map(item => ({
+      x: item.x,
+      y: item.y,
+      power: item.power ?? 0,
+      hits: item.hits ?? 0,
+      hitsMax: item.hitsMax ?? 0,
+      ticksToDecay: ticksUntil(item.decayTime),
+    }));
+
+  const deposits = objects
+    .filter(item => item.type === 'deposit')
+    .map(item => {
+      const harvested = item.harvested ?? 0;
+      return {
+        x: item.x,
+        y: item.y,
+        type: item.depositType,
+        harvested,
+        lastCooldown: item.lastCooldown ?? (harvested > 0 ? Math.ceil(0.001 * Math.pow(harvested, 1.2)) : 0),
+        cooldown: ticksUntil(item.cooldownTime),
+        ticksToDecay: ticksUntil(item.decayTime),
+      };
+    });
+
+  const droppedResources = {};
+  for (const item of objects) {
+    if (item.type !== 'energy' && item.type !== 'resource') continue;
+    const resType = item.resourceType || 'energy';
+    const rawAmount = item[resType] ?? item.amount ?? item.energy ?? 0;
+    const amount = Number(rawAmount);
+    if (Number.isFinite(amount) && amount > 0) {
+      droppedResources[resType] = (droppedResources[resType] || 0) + amount;
+    }
+  }
+
+  const tombstoneList = objects.filter(item => item.type === 'tombstone');
+  const tombstoneStore = {};
+  for (const item of tombstoneList) addStoreInto(tombstoneStore, item.store);
+
+  const ruinList = objects.filter(item => item.type === 'ruin');
+  const ruinStore = {};
+  for (const item of ruinList) addStoreInto(ruinStore, item.store);
+
+  const ownSites = owned.filter(item => item.type === 'constructionSite');
+  const constructionSitesByType = {};
+  let constructionRemainingEnergy = 0;
+  for (const site of ownSites) {
+    const type = site.structureType || 'unknown';
+    const progress = site.progress ?? 0;
+    const progressTotal = site.progressTotal ?? 0;
+    const remaining = Math.max(0, progressTotal - progress);
+    const entry = constructionSitesByType[type] || (constructionSitesByType[type] = {count: 0, progress: 0, progressTotal: 0, remaining: 0});
+    entry.count += 1;
+    entry.progress += progress;
+    entry.progressTotal += progressTotal;
+    entry.remaining += remaining;
+    constructionRemainingEnergy += remaining;
+  }
+
+  const containerList = objects.filter(item => item.type === 'container');
+  let containerEnergy = 0;
+  let containerTotalStore = 0;
+  for (const c of containerList) {
+    const energy = Number(c.store?.energy);
+    if (Number.isFinite(energy) && energy > 0) containerEnergy += energy;
+    if (c.store && typeof c.store === 'object') {
+      for (const v of Object.values(c.store)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) containerTotalStore += n;
+      }
+    }
+  }
+  const containers = {count: containerList.length, totalEnergy: containerEnergy, totalStore: containerTotalStore};
+
+  const ownLinkList = owned.filter(item => item.type === 'link');
+  const links = {
+    count: ownLinkList.length,
+    totalEnergy: ownLinkList.reduce((sum, l) => {
+      const energy = Number(l.store?.energy ?? l.energy ?? 0);
+      return sum + (Number.isFinite(energy) && energy > 0 ? energy : 0);
+    }, 0),
+  };
 
   const spawningDetails = owned
     .filter(item => item.type === 'spawn' && item.spawning)
@@ -383,7 +518,19 @@ function objectSummary(objects, userId, {users = {}, gameTime} = {}) {
     ownFactories: countOwn('factory'),
     factoryDetails,
     nuker: nukerDetails,
-    constructionSites: objects.filter(item => item.type === 'constructionSite' && item.user === userId).length,
+    constructionSites: ownSites.length,
+    constructionSitesByType,
+    constructionRemainingEnergy,
+    droppedResources,
+    tombstones: tombstoneList.length,
+    tombstoneStore,
+    ruins: ruinList.length,
+    ruinStore,
+    containers,
+    links,
+    terminalNode,
+    powerBanks,
+    deposits,
     sources,
     mineral,
     structures,
