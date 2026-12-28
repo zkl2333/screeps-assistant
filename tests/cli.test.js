@@ -103,6 +103,7 @@ assert.equal(cliFailure(['logs', '--text', '--pick', 'x', '--fields', 'text']), 
 assert.match(cliFailure(['logs', '--duration', '0']), /^查询失败：--duration 必须是 1～\d+ 的整数（秒），收到：0$/);
 assert.match(cliFailure(['logs', '--limit', 'abc']), /^查询失败：--limit 必须是 1～\d+ 的整数，收到：abc$/);
 assert.equal(cliFailure(['logs', '--grep', '']), '查询失败：--grep 不能为空');
+assert.equal(cliFailure(['map', '--room', 'W19N28', '--fast', '--ascii']), '查询失败：map --fast 不拉取地形数据，不能和 --ascii 一起用');
 
 const creeps = [
   {name: 'h1', memory: {role: 'harvester', room: 'E1N1'}},

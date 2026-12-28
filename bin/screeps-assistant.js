@@ -387,6 +387,9 @@ async function main() {
     return;
   }
   if (args.command === 'map' && args.ascii) {
+    if (args.fast) {
+      throw new Error('map --fast 不拉取地形数据，不能和 --ascii 一起用');
+    }
     const scan = await command.run({...opts, summaryOnly: false});
     for (const item of scan.results) {
       if (!item.ok) continue;
