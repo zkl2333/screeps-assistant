@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+early_access: false
+tone_instructions: "聚焦命令注入与跨平台参数截断、stdio MCP 协议边界、实时连接泄漏与凭据脱敏，免客套寒暄。"
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  collapse_walkthrough: true
+  sequence_diagrams: true
+  poem: true
+  in_progress_fortune: true
+  path_filters:
+    - "!.cache/**"
+    - "!package-lock.json"
+  path_instructions:
+    - path: "{bin,src,tools}/**/*.{js,mjs,ts}"
+      instructions: |
+        重点检查 Windows cmd.exe / Git Bash 参数转义与文件输入边界、stdio MCP 标准输出污染（严禁非 JSON 日志写入 stdout）、WebSocket/Socket 断线重连资源释放及 Screeps Token 脱敏。
+  auto_review:
+    enabled: true
+    drafts: false
