@@ -393,7 +393,10 @@ async function runTests() {
             this.emit('unexpected-response', {}, {statusCode: 502, statusMessage: 'Bad Gateway', resume: () => { resumedResp += 1; }});
           });
         }
-        terminate() { terminatedNew += 1; }
+        terminate() {
+          terminatedNew += 1;
+          process.nextTick(() => this.emit('error', new Error('WebSocket was closed before the connection was established')));
+        }
       }
       const wsClient = new EventEmitter();
       wsClient.ws = staleWs;
@@ -403,9 +406,56 @@ async function runTests() {
       wsClient.http = {server: {url: baseURL}, token: 'tok', appConfig: {wsReconnect: false}};
       patchLanCompat({socket: wsClient, _http: {defaults: {}}}, {transport: fallbackTransport, WebSocketImpl: MockUnexpectedWs});
       await assert.rejects(() => wsClient.connect(), /WS Unexpected Response: 502 Bad Gateway/);
+      await new Promise(resolve => setImmediate(resolve));
       assert.equal(terminatedOld, 1);
       assert.equal(terminatedNew, 1);
       assert.equal(resumedResp, 1);
+
+      // 4e. 回归测试（f_de1b883b）：prevWs 处于 CONNECTING 握手期，重连调用 terminate() 同步与异步 emit('error') 均不得触发未捕获异常。
+      for (const mode of ['async', 'sync']) {
+        let prevTerminated = 0;
+        const connectingPrevWs = new EventEmitter();
+        connectingPrevWs.readyState = 0; // WebSocket.CONNECTING
+        // 模拟旧连接原本挂有监听，随后被 removeAllListeners 清除
+        connectingPrevWs.on('error', () => {});
+        connectingPrevWs.terminate = () => {
+          prevTerminated += 1;
+          const err = new Error('WebSocket was closed before the connection was established');
+          if (mode === 'sync') {
+            connectingPrevWs.emit('error', err);
+          } else {
+            process.nextTick(() => connectingPrevWs.emit('error', err));
+          }
+        };
+
+        class MockOpenWs extends EventEmitter {
+          constructor() {
+            super();
+            process.nextTick(() => this.emit('open'));
+          }
+          terminate() {}
+        }
+
+        const reconnectClient = new EventEmitter();
+        reconnectClient.ws = connectingPrevWs;
+        reconnectClient.__connected = false;
+        reconnectClient.__reconnecting = false;
+        reconnectClient.__authed = false;
+        reconnectClient.__subQueue = [];
+        reconnectClient.__subs = {};
+        Object.defineProperty(reconnectClient, 'connected', {get() { return this.__connected; }});
+        reconnectClient.connect = async () => {};
+        reconnectClient.auth = async () => {};
+        reconnectClient.http = {server: {url: baseURL}, token: 'tok', appConfig: {wsReconnect: false, wsResubscribe: false}};
+
+        patchLanCompat({socket: reconnectClient, _http: {defaults: {}}}, {transport: fallbackTransport, WebSocketImpl: MockOpenWs});
+        await reconnectClient.connect();
+        // 让 nextTick 中的异步 error 事件落盘，确认不会抛未捕获异常
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(prevTerminated, 1, `mode=${mode}`);
+        assert.equal(reconnectClient.connected, true, `mode=${mode}`);
+        assert.equal(connectingPrevWs.listenerCount('error'), 1, `mode=${mode} 应挂载兜底 error 监听`);
+      }
     }
 
     fallbackTransport.destroy();

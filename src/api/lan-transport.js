@@ -391,6 +391,27 @@ class NcSocket extends Duplex {
   }
 }
 
+function destroyQuietly(target) {
+  if (!target || target.destroyed) return;
+  target.on?.('error', () => {});
+  target.destroy?.();
+}
+
+function terminateWsQuietly(ws) {
+  if (!ws) return;
+  try {
+    ws.removeAllListeners?.();
+    ws.on?.('error', () => {});
+    if (typeof ws.terminate === 'function') {
+      ws.terminate();
+    } else if (typeof ws.close === 'function') {
+      ws.close();
+    }
+  } catch {
+    // 忽略旧连接销毁异常
+  }
+}
+
 function openNcConnection({host, port, secure, options, ncPath, spawnImpl, connectTls = tls.connect}) {
   const ncSocket = new NcSocket({host, port, ncPath, spawnImpl});
   if (!secure) return ncSocket;
@@ -409,27 +430,22 @@ function openNcConnection({host, port, secure, options, ncPath, spawnImpl, conne
   try {
     tlsSocket = connectTls(tlsOptions);
   } catch (error) {
-    ncSocket.destroy();
+    destroyQuietly(ncSocket);
     throw error;
   }
   tlsSocket[kLanFallback] = true;
   tlsSocket._lanNcSocket = ncSocket;
   tlsSocket.once('close', () => {
-    if (!ncSocket.destroyed) ncSocket.destroy();
+    destroyQuietly(ncSocket);
   });
   ncSocket.once('close', () => {
-    if (!tlsSocket.destroyed) tlsSocket.destroy();
+    destroyQuietly(tlsSocket);
   });
   return tlsSocket;
 }
 
 function waitForNcSpawn(socket, callback, signal) {
   const baseSocket = socket instanceof NcSocket ? socket : socket._lanNcSocket;
-  const destroyQuietly = target => {
-    if (!target || target.destroyed) return;
-    target.on('error', () => {});
-    target.destroy();
-  };
   if (signal?.aborted) {
     destroyQuietly(socket);
     destroyQuietly(baseSocket);
@@ -573,8 +589,7 @@ function createLanTransport(deps = {}) {
       if (settled) return;
       settled = true;
       cleanup();
-      nativeSocket.on('error', () => {});
-      nativeSocket.destroy();
+      destroyQuietly(nativeSocket);
       callback(signal.reason || Object.assign(new Error('The operation was aborted'), {name: 'AbortError'}));
     };
 
@@ -589,8 +604,7 @@ function createLanTransport(deps = {}) {
       if (settled) return;
       settled = true;
       cleanup();
-      nativeSocket.on('error', () => {});
-      nativeSocket.destroy();
+      destroyQuietly(nativeSocket);
 
       if (!isUnreachableError(err) || !ncAvailable) {
         callback(err);
@@ -689,12 +703,7 @@ function patchLanCompat(api, {transport = getSharedLanTransport(), WebSocketImpl
         if (this.ws) {
           const prevWs = this.ws;
           this.ws = null;
-          try {
-            prevWs.removeAllListeners();
-            prevWs.terminate();
-          } catch {
-            // 忽略旧连接销毁异常
-          }
+          terminateWsQuietly(prevWs);
         }
         let settled = false;
         const ws = new WebSocketImpl(wsurl, {agent});
@@ -741,8 +750,9 @@ function patchLanCompat(api, {transport = getSharedLanTransport(), WebSocketImpl
         });
         ws.on('unexpected-response', (_req, res) => {
           if (this.ws !== ws) return;
+          this.ws = null;
           res?.resume?.();
-          ws.terminate();
+          terminateWsQuietly(ws);
           const err = new Error(`WS Unexpected Response: ${res.statusCode} ${res.statusMessage}`);
           emitErrorSafely(err);
           if (!settled) {
