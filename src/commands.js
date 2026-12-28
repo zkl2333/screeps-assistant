@@ -254,11 +254,15 @@ const COMMAND_TABLE = [
       noCache: {type: 'boolean', description: '不用地形缓存'},
       summaryOnly: {type: 'boolean', description: '只返回范围汇总，不返回逐房间结果'},
       rank: {type: 'boolean', description: '按双 Source、平原比例、矿物等对扫描房间打分排序'},
+      fast: {type: 'boolean', description: '快速模式：调用 /api/game/map-stats 批量拉取房间状态、归属、RCL、预定与原矿（单请求百房，不拉地形与逐房对象，防触发 API 限流）'},
     },
-    run: async options => {
-      const scan = await scanRooms(options);
+    run: async (options, deps) => {
+      const scan = await scanRooms(options, deps);
       if (!options.summaryOnly) return scan;
       const out = {target: scan.target, shard: scan.shard, summary: scan.summary};
+      if (scan.mode !== undefined) out.mode = scan.mode;
+      if (scan.gameTime !== undefined) out.gameTime = scan.gameTime;
+      if (scan.fastRank !== undefined) out.fastRank = scan.fastRank;
       if (scan.ranked) out.ranked = scan.ranked;
       return out;
     },

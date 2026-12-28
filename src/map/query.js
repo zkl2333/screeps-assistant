@@ -6,6 +6,8 @@ const {context} = require('../api/client');
 const {featureMap, formatRoomName, getNeighborRooms, rankRooms, summarizeResults, summarizeRoom} = require('./analysis');
 
 const DEFAULT_CONCURRENCY = 4;
+const MAP_STATS_BATCH_SIZE = 100;
+const MAP_STATS_STAT_NAME = 'minerals0';
 const CACHE_DIR = path.resolve(__dirname, '..', '..', '.cache', 'map');
 
 /** 根据命令行参数确定要扫描的房间列表；--all 需要先读到世界尺寸。 */
@@ -112,9 +114,152 @@ async function scanRoom(api, server, shard, room, version, {noCache = false, cac
   return {...result, terrainCached: terrainResult.cached};
 }
 
+/**
+ * 汇总 /api/game/map-stats 回包（纯函数）。
+ * 控制器 level === 0 在 Screeps 中表示预定而非占领，归入 reservedBy。
+ */
+function summarizeMapStats(roomsToQuery = [], response = {}) {
+  const stats = response?.stats && typeof response.stats === 'object' ? response.stats : {};
+  const users = response?.users && typeof response.users === 'object' ? response.users : {};
+  const resolveUser = userId => {
+    if (!userId) return null;
+    const entry = Object.prototype.hasOwnProperty.call(users, userId) ? users[userId] : null;
+    return entry?.username || userId;
+  };
+
+  let normal = 0;
+  let closed = 0;
+  let owned = 0;
+  let reserved = 0;
+  let unowned = 0;
+  const minerals = {};
+
+  const results = roomsToQuery.map(room => {
+    const raw = (Object.prototype.hasOwnProperty.call(stats, room) ? stats[room] : null) || {};
+    const ownUserId = raw.own?.user || null;
+    const ownLevel = Number(raw.own?.level) || 0;
+    const owner = ownLevel > 0 ? resolveUser(ownUserId) : null;
+    const rcl = ownLevel > 0 ? ownLevel : null;
+    const reserveUserId = raw.reserve?.user || (ownLevel === 0 ? ownUserId : null);
+    const reservedBy = reserveUserId ? resolveUser(reserveUserId) : null;
+    const mineral = raw.minerals0?.type || null;
+    const mineralDensity = raw.minerals0?.density ?? null;
+    const status = raw.status || 'unknown';
+
+    if (status === 'normal') normal++;
+    else if (status === 'closed') closed++;
+
+    if (owner) owned++;
+    else if (reservedBy) reserved++;
+    else unowned++;
+
+    if (mineral) {
+      const prev = Object.prototype.hasOwnProperty.call(minerals, mineral) ? minerals[mineral] : 0;
+      minerals[mineral] = prev + 1;
+    }
+
+    return {
+      ok: true,
+      value: {
+        room,
+        status,
+        owner,
+        rcl,
+        reservedBy,
+        mineral,
+        mineralDensity,
+        safeMode: Boolean(raw.safeMode),
+        isPowerEnabled: Boolean(raw.isPowerEnabled),
+        sign: raw.sign
+          ? {
+            username: resolveUser(raw.sign.user),
+            text: raw.sign.text,
+            time: raw.sign.time,
+          }
+          : null,
+      },
+    };
+  });
+
+  return {
+    gameTime: response?.gameTime ?? null,
+    summary: {rooms: results.length, normal, closed, owned, reserved, unowned, minerals},
+    results,
+  };
+}
+
+/** 快速模式的轻量排序：无主 normal 房优先、X 矿加分、已占领与 closed 扣分。 */
+function rankFastRooms(results = []) {
+  return results
+    .filter(item => item && item.ok && item.value)
+    .map(({value: room}) => {
+      let score = 0;
+      if (room.status === 'normal') score += 20;
+      else if (room.status === 'closed') score -= 40;
+      if (!room.owner && !room.reservedBy) score += 30;
+      else if (!room.owner && room.reservedBy) score += 10;
+      else score -= 30;
+      if (room.mineral === 'X') score += 15;
+      else if (room.mineral) score += 5;
+      return {
+        room: room.room,
+        score,
+        status: room.status,
+        owner: room.owner,
+        rcl: room.rcl,
+        reservedBy: room.reservedBy,
+        mineral: room.mineral,
+        mineralDensity: room.mineralDensity,
+        fastRank: true,
+      };
+    })
+    .sort((a, b) => b.score - a.score || (b.mineralDensity ?? 0) - (a.mineralDensity ?? 0) || (a.room < b.room ? -1 : a.room > b.room ? 1 : 0));
+}
+
+/** 快速批量扫描：按每批最多 100 房调用 /api/game/map-stats（不拉地形与逐房对象）。 */
+async function scanRoomsFast(options = {}, deps = {}) {
+  const resolveContext = deps.context || context;
+  const {target, config, shard, api} = await resolveContext(options);
+  let worldSize = null;
+  if (options.all) worldSize = await api.gameWorldSize(shard);
+  const roomsToQuery = [...new Set(collectRooms({...options, worldSize}))];
+  if (!roomsToQuery.length) throw new Error('map 命令需要 --room、--rooms、--around 或 --all 指定扫描范围');
+
+  const mergedStats = {};
+  const mergedUsers = {};
+  let gameTime = null;
+  for (let i = 0; i < roomsToQuery.length; i += MAP_STATS_BATCH_SIZE) {
+    const chunk = roomsToQuery.slice(i, i + MAP_STATS_BATCH_SIZE);
+    const response = await api.gameMapStats(chunk, MAP_STATS_STAT_NAME, shard);
+    if (response?.stats && typeof response.stats === 'object') Object.assign(mergedStats, response.stats);
+    if (response?.users && typeof response.users === 'object') Object.assign(mergedUsers, response.users);
+    if (Number.isFinite(response?.gameTime)) {
+      gameTime = gameTime === null ? response.gameTime : Math.max(gameTime, response.gameTime);
+    }
+  }
+
+  const summarized = summarizeMapStats(roomsToQuery, {gameTime, stats: mergedStats, users: mergedUsers});
+  const output = {
+    target,
+    server: config.server,
+    shard,
+    mode: 'fast',
+    gameTime: summarized.gameTime,
+    summary: summarized.summary,
+    results: summarized.results,
+  };
+  if (options.rank) {
+    output.fastRank = true;
+    output.ranked = rankFastRooms(summarized.results);
+  }
+  return output;
+}
+
 /** 批量扫描房间，返回逐房间结果和范围汇总。 */
-async function scanRooms(options = {}) {
-  const {target, config, shard, api} = await context(options);
+async function scanRooms(options = {}, deps = {}) {
+  if (options.fast) return scanRoomsFast(options, deps);
+  const resolveContext = deps.context || context;
+  const {target, config, shard, api} = await resolveContext(options);
   const version = await api.version();
   let worldSize = null;
   if (options.all) worldSize = await api.gameWorldSize(shard);
@@ -153,14 +298,18 @@ async function readWorld(options = {}) {
 module.exports = {
   CACHE_DIR,
   DEFAULT_CONCURRENCY,
+  MAP_STATS_BATCH_SIZE,
   collectRooms,
   loadTerrain,
   mapLimit,
   parseCacheTtl,
   parseConcurrency,
+  rankFastRooms,
   readTerrainCache,
   readWorld,
   scanRoom,
   scanRooms,
+  scanRoomsFast,
+  summarizeMapStats,
   writeTerrainCache,
 };

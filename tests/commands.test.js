@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const {COMMAND_BY_NAME, COMMAND_TABLE, flagName, tableFlags} = require('../src/commands');
 const {COMMANDS, BOOLEAN_FLAGS, VALUE_FLAGS, commandArgs, helpText, parseArgs} = require('../src/cli/args');
+const {rankFastRooms, scanRooms, scanRoomsFast, summarizeMapStats} = require('../src/map/query');
 
 // 命令表是 CLI 和 MCP 的唯一来源：名字唯一、每个命令都有处理函数说明。
 assert.equal(new Set(COMMAND_TABLE.map(command => command.name)).size, COMMAND_TABLE.length);
@@ -70,4 +71,176 @@ assert.deepEqual(COMMAND_BY_NAME['server-status'].params.range.enum, ['24h', '7d
 assert.doesNotThrow(() => commandArgs(['server-status', '--shard', 'shard2', '--range', '24h']));
 assert.match(helpText(), /server-status\s+/);
 
-console.log('命令表测试通过');
+// map 命令支持 --fast 参数（CLI 与命令表一致）。
+assert.equal(COMMAND_BY_NAME.map.params.fast.type, 'boolean');
+assert.ok(BOOLEAN_FLAGS.has('fast'));
+assert.deepEqual(parseArgs(['map', '--around', 'W19N28', '--radius', '5', '--fast', '--rank', '--summary-only']), {
+  _: [],
+  around: 'W19N28',
+  radius: '5',
+  fast: true,
+  rank: true,
+  'summary-only': true,
+  command: 'map',
+});
+
+// 异步单元测试：summarizeMapStats / rankFastRooms / scanRoomsFast / scanRooms(--fast)
+let asyncDone = false;
+process.on('exit', () => {
+  if (!asyncDone) {
+    console.error('命令表异步测试未完成');
+    process.exitCode = 1;
+  }
+});
+
+(async () => {
+  // 反例 1：radius=5（121 间房）超过单批 100 上限时切成 2 批（100 + 21），合并 stats/users；
+  // 某房间在 stats 中缺失、或 users 缺对应 userId 时不抛 TypeError，回退保留原始 userId。
+  const calls = [];
+  const mockApi = {
+    async gameMapStats(rooms, statName, shard) {
+      calls.push({count: rooms.length, statName, shard, rooms: [...rooms]});
+      if (calls.length === 1) {
+        return {
+          ok: 1,
+          gameTime: 585822,
+          stats: {
+            [rooms[0]]: {
+              status: 'normal',
+              own: {user: 'u-alice', level: 7},
+              reserve: {user: 'u-alice', endTime: 589000},
+              sign: {user: 'u-missing-sign', text: 'hello', time: 170719},
+              minerals0: {type: 'X', density: 2},
+            },
+            [rooms[1]]: {
+              status: 'closed',
+            },
+          },
+          users: {
+            'u-alice': {_id: 'u-alice', username: 'alice'},
+          },
+        };
+      }
+      return {
+        ok: 1,
+        gameTime: 585825,
+        stats: {
+          [rooms[0]]: {
+            status: 'normal',
+            own: {user: 'u-missing-owner', level: 3},
+            minerals0: {type: 'H', density: 4},
+          },
+        },
+        users: {},
+      };
+    },
+    async version() { throw new Error('fast 模式不应调用 api.version'); },
+    async gameRoomStatus() { throw new Error('fast 模式不应调用 api.gameRoomStatus'); },
+    async gameRoomObjects() { throw new Error('fast 模式不应调用 api.gameRoomObjects'); },
+    async gameRoomTerrainUnencoded() { throw new Error('fast 模式不应调用 api.gameRoomTerrainUnencoded'); },
+  };
+  const mockDeps = {
+    context: async () => ({target: 'main', config: {server: 'main'}, shard: 'shard2', api: mockApi}),
+  };
+
+  const fastScan = await scanRooms({around: 'W19N28', radius: 5, fast: true, rank: true}, mockDeps);
+  assert.equal(calls.length, 2, '121 间房必须切成 2 批');
+  assert.deepEqual(calls.map(c => c.count), [100, 21], '两批数量应为 100 + 21');
+  assert.deepEqual(calls.map(c => c.statName), ['minerals0', 'minerals0']);
+  assert.deepEqual(calls.map(c => c.shard), ['shard2', 'shard2']);
+  assert.equal(fastScan.mode, 'fast');
+  assert.equal(fastScan.gameTime, 585825);
+  assert.equal(fastScan.results.length, 121);
+  assert.equal(fastScan.fastRank, true);
+  assert.equal(fastScan.ranked.length, 121);
+  assert.equal(fastScan.ranked[0].fastRank, true);
+
+  const byRoom = Object.fromEntries(fastScan.results.map(item => [item.value.room, item.value]));
+  const firstBatchRoom = calls[0].rooms[0];
+  const closedRoom = calls[0].rooms[1];
+  const missingRoom = calls[0].rooms[2];
+  const secondBatchRoom = calls[1].rooms[0];
+
+  assert.deepEqual(byRoom[firstBatchRoom], {
+    room: firstBatchRoom,
+    status: 'normal',
+    owner: 'alice',
+    rcl: 7,
+    reservedBy: 'alice',
+    mineral: 'X',
+    mineralDensity: 2,
+    safeMode: false,
+    isPowerEnabled: false,
+    sign: {username: 'u-missing-sign', text: 'hello', time: 170719},
+  });
+  assert.equal(byRoom[closedRoom].status, 'closed');
+  assert.equal(byRoom[missingRoom].status, 'unknown', 'stats 缺失的房间不应报错，回退 unknown');
+  assert.equal(byRoom[missingRoom].owner, null);
+  assert.equal(byRoom[missingRoom].mineral, null);
+  assert.equal(byRoom[secondBatchRoom].owner, 'u-missing-owner', 'users 缺对应 userId 时回退原始 userId');
+  assert.equal(byRoom[secondBatchRoom].rcl, 3);
+  assert.equal(byRoom[secondBatchRoom].mineral, 'H');
+  assert.equal(byRoom[secondBatchRoom].mineralDensity, 4);
+
+  // 反例 2：own.level === 0（官方表示预定而非占领）与 own.level === 7 同时出现时，
+  // 绝不能把 level === 0 误标为已占领主房。
+  const summarized = summarizeMapStats(['W1N1', 'W1N2', 'W1N3', 'W1N4', 'W1N5'], {
+    gameTime: 100,
+    stats: {
+      W1N1: {status: 'normal', own: {user: 'u1', level: 0}, minerals0: {type: 'X', density: 3}},
+      W1N2: {status: 'normal', own: {user: 'u2', level: 7}, safeMode: 120, isPowerEnabled: true, minerals0: {type: 'H', density: 1}},
+      W1N3: {status: 'normal', reserve: {user: 'u3', endTime: 200}, minerals0: {type: 'X', density: 1}},
+      W1N4: {status: 'normal', minerals0: {type: 'O', density: 2}},
+      W1N5: {status: 'closed'},
+    },
+    users: {
+      u1: {username: 'reserver0'},
+      u2: {username: 'owner7'},
+      u3: {username: 'reserver3'},
+    },
+  });
+  const sMap = Object.fromEntries(summarized.results.map(r => [r.value.room, r.value]));
+  assert.equal(sMap.W1N1.owner, null, 'own.level === 0 不得标记 owner');
+  assert.equal(sMap.W1N1.rcl, null, 'own.level === 0 不得标记 rcl');
+  assert.equal(sMap.W1N1.reservedBy, 'reserver0', 'own.level === 0 应归入 reservedBy');
+  assert.equal(sMap.W1N2.owner, 'owner7');
+  assert.equal(sMap.W1N2.rcl, 7);
+  assert.equal(sMap.W1N2.safeMode, true);
+  assert.equal(sMap.W1N2.isPowerEnabled, true);
+  assert.equal(sMap.W1N3.owner, null);
+  assert.equal(sMap.W1N3.reservedBy, 'reserver3');
+  assert.deepEqual(summarized.summary, {
+    rooms: 5,
+    normal: 4,
+    closed: 1,
+    owned: 1,
+    reserved: 2,
+    unowned: 2,
+    minerals: {X: 2, H: 1, O: 1},
+  });
+
+  // 轻量排序：无主 normal + X 矿排最前，已占领与 closed 靠后
+  const ranked = rankFastRooms(summarized.results);
+  assert.equal(ranked[0].room, 'W1N4', '无主 normal 房应优先');
+  assert.equal(ranked[ranked.length - 1].room, 'W1N5', 'closed 房应垫底');
+  assert.ok(ranked.every(item => item.fastRank === true));
+
+  // scanRoomsFast 缺少范围参数时报错
+  await assert.rejects(() => scanRoomsFast({}, mockDeps), /指定扫描范围/);
+
+  // map.run({fast: true, summaryOnly: true, rank: true}) 保留 mode / gameTime / fastRank / ranked，且省略 results
+  calls.length = 0;
+  const summaryOnlyOut = await COMMAND_BY_NAME.map.run(
+    {around: 'W19N28', radius: 1, fast: true, summaryOnly: true, rank: true},
+    mockDeps,
+  );
+  assert.equal(summaryOnlyOut.mode, 'fast');
+  assert.equal(summaryOnlyOut.gameTime, 585822);
+  assert.equal(summaryOnlyOut.fastRank, true);
+  assert.ok(Array.isArray(summaryOnlyOut.ranked));
+  assert.equal('results' in summaryOnlyOut, false);
+
+  console.log('命令表测试通过');
+})().then(() => {
+  asyncDone = true;
+});

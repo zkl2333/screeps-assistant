@@ -246,7 +246,7 @@ process.on('exit', () => {
       {tick: 105, shard: 'shard2', text: 'no shard line'},
       {shard: 'shardX', text: 'x line'},
     ]);
-    assert.deepEqual(all.logs, ['听了 30 秒：收到 6 行（目标分片 4 行），输出 6 行']);
+    assert.deepEqual(all.logs, ['听了 30 秒：收到 6 行（shard2: 4, shard3: 1, shardX: 1），输出 6 行']);
     assert.deepEqual(Object.keys(all.entries[0]), ['tick', 'shard', 'text'], '字段顺序固定');
     assert.deepEqual(Object.keys(all.entries[1]), ['shard', 'text']);
   }
@@ -600,6 +600,88 @@ process.on('exit', () => {
     assert.doesNotThrow(() => socket.emit('error', new Error('socket reset')));
     timers[0]();
     assert.deepEqual(await run, []);
+  }
+
+  // collectLogs 12：allShards 跨分片分布统计（含缺失 shard、空 string/null shard、0 行与不写 stdout）
+  {
+    const parseShardSum = line => {
+      const m = line.match(/^听了 \S+ 秒：收到 (\d+) 行（(.+)），输出 (\d+) 行/);
+      assert.ok(m, `摘要格式不匹配：${line}`);
+      const allLines = Number(m[1]);
+      const inner = m[2];
+      if (allLines === 0) return {allLines, inner, sum: 0};
+      const sum = inner.split(', ').reduce((acc, part) => {
+        const pair = part.match(/^([^:]+): (\d+)$/);
+        assert.ok(pair, `分片计数格式不匹配：${part}`);
+        return acc + Number(pair[2]);
+      }, 0);
+      return {allLines, inner, sum};
+    };
+
+    const origStdoutWrite = process.stdout.write;
+    let stdoutWrites = 0;
+    process.stdout.write = (...args) => {
+      stdoutWrites += 1;
+      return origStdoutWrite.apply(process.stdout, args);
+    };
+    try {
+      // 跨分片 + shard 缺失（undefined 归入目标分片）+ shard 为 null/''（归入 unknown）
+      const mixed = await listen({allShards: true}, h => {
+        h.emit(shardEvent(['s1-1', 's1-2', 's1-3'], 'shard1'));
+        h.emit(shardEvent(['s0-1'], 'shard0'));
+        h.emit({messages: {log: ['undef-1']}});
+        h.emit({shard: null, messages: {log: ['null-1']}});
+        h.emit({shard: '', messages: {log: ['empty-1']}});
+      });
+      assert.equal(mixed.logs.length, 1);
+      assert.equal(mixed.logs[0], '听了 30 秒：收到 7 行（shard0: 1, shard1: 3, shard2: 1, unknown: 2），输出 7 行');
+      const parsedMixed = parseShardSum(mixed.logs[0]);
+      assert.equal(parsedMixed.sum, parsedMixed.allLines, '各分片计数之和必须严格等于 allLines');
+
+      // allShards 但 0 行日志
+      const empty = await listen({allShards: true}, () => {});
+      assert.deepEqual(empty.logs, ['听了 30 秒：收到 0 行（全部分片），输出 0 行']);
+
+      // allShards + grep 过滤后输出行数减少，但括号内仍解释收到的 allLines 构成
+      const filtered = await listen({allShards: true, grep: 'keep'}, h => {
+        h.emit(shardEvent(['keep 1', 'drop 1', 'drop 2'], 'shard1'));
+        h.emit(shardEvent(['keep 2', 'drop 3'], 'shard0'));
+      });
+      assert.deepEqual(filtered.logs, ['听了 30 秒：收到 5 行（shard0: 2, shard1: 3），输出 2 行']);
+      const parsedFiltered = parseShardSum(filtered.logs[0]);
+      assert.equal(parsedFiltered.sum, parsedFiltered.allLines);
+
+      // 默认 log 走 console.error，绝不写 stdout
+      const origConsoleError = console.error;
+      const errLogs = [];
+      console.error = msg => errLogs.push(msg);
+      try {
+        const h = createHarness({gameTime: ticked});
+        h.clock.now = START;
+        const depsNoLog = {...h.deps};
+        delete depsNoLog.log;
+        const run = collectLogs({duration: 30, allShards: true}, depsNoLog);
+        await settle();
+        h.emit(shardEvent(['a'], 'shard1'));
+        h.clock.now = END;
+        h.timers[0].fn();
+        await run;
+        assert.deepEqual(errLogs, ['听了 30 秒：收到 1 行（shard1: 1），输出 1 行']);
+      } finally {
+        console.error = origConsoleError;
+      }
+
+      // 单分片模式（未传 allShards）文案 100% 保持原样
+      const single = await listen({}, h => {
+        h.emit(shardEvent(['a', 'b'], 'shard2'));
+        h.emit(shardEvent(['c'], 'shard3'));
+      });
+      assert.deepEqual(single.logs, ['听了 30 秒：收到 3 行（目标分片 2 行），输出 2 行']);
+
+      assert.equal(stdoutWrites, 0, 'collectLogs 绝不能写入 stdout');
+    } finally {
+      process.stdout.write = origStdoutWrite;
+    }
   }
 })().then(() => {
   finished = true;

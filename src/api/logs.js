@@ -116,17 +116,18 @@ function logLines(data) {
 function parseEvent(data, {shard, allShards, errors, grep}) {
   const lines = logLines(data);
   const isTarget = data?.shard === undefined || data.shard === shard;
+  const shardName = (isTarget ? shard : data.shard) || 'unknown';
   const entries = [];
   if (isTarget || allShards) {
     for (const line of lines) {
-      const entry = {shard: isTarget ? shard : data.shard, text: line.text};
+      const entry = {shard: shardName, text: line.text};
       if (line.error) entry.error = true;
       if (errors && !isErrorEntry(entry)) continue;
       if (grep !== undefined && !entry.text.toLowerCase().includes(grep)) continue;
       entries.push(entry);
     }
   }
-  return {lines: lines.length, targetLines: isTarget ? lines.length : 0, entries};
+  return {lines: lines.length, targetLines: isTarget ? lines.length : 0, shardName, entries};
 }
 
 /**
@@ -160,6 +161,7 @@ async function collectLogs(options = {}, deps = {}) {
   let collected = 0;
   let allLines = 0;
   let targetLines = 0;
+  const byShard = Object.create(null);
 
   // 结束信号：duration 到、收满 limit、signal abort，以先到者为准；结束后到达的事件不再记录。
   let ended = false;
@@ -182,6 +184,7 @@ async function collectLogs(options = {}, deps = {}) {
     const parsed = parseEvent(event?.data, filter);
     allLines += parsed.lines;
     targetLines += parsed.targetLines;
+    if (parsed.lines > 0) byShard[parsed.shardName] = (byShard[parsed.shardName] || 0) + parsed.lines;
     if (!parsed.entries.length) return;
     records.push({at, entries: parsed.entries});
     collected += parsed.entries.length;
@@ -238,7 +241,15 @@ async function collectLogs(options = {}, deps = {}) {
   });
 
   const seconds = Math.round((end.before - start.before) / 100) / 10;
-  let summary = `听了 ${seconds} 秒：收到 ${allLines} 行（目标分片 ${targetLines} 行），输出 ${result.length} 行`;
+  const scopeSummary = filter.allShards
+    ? (allLines > 0
+      ? Object.entries(byShard)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, count]) => `${name}: ${count}`)
+        .join(', ')
+      : '全部分片')
+    : `目标分片 ${targetLines} 行`;
+  let summary = `听了 ${seconds} 秒：收到 ${allLines} 行（${scopeSummary}），输出 ${result.length} 行`;
   if (reason === 'limit' || truncated) summary += '；已达 --limit，提前结束';
   if (!start.anchor || !end.anchor) summary += '；读不到当前 tick，条目没有估算 tick';
   if (reason === 'abort') summary += '；被中断';
