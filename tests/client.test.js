@@ -4,7 +4,20 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {gclProgress, objectSummary, patchSeasonHistory, resolveServerConfig, resolveShards, resolveTarget} = require('../src/api/client');
+const {
+  extractShardInfo,
+  extractUserRooms,
+  gclProgress,
+  objectSummary,
+  patchSeasonHistory,
+  readSummary,
+  resolveConfigFile,
+  resolveServerConfig,
+  resolveShards,
+  resolveTarget,
+  sanitizeUrl,
+} = require('../src/api/client');
+const clientModule = require('../src/api/client');
 
 // 内置目标不依赖本机 .screeps.yml：传一个不存在的配置路径。
 const NO_CONFIG = path.join(os.tmpdir(), `screeps-assistant-no-config-${process.pid}.yml`);
@@ -292,5 +305,134 @@ assert.equal(facilityRoom.controller.safeMode, 2000);
     patchSeasonHistory(untouched);
     assert.equal(untouched.history, originalSeasonHistory);
   }
+
+  // worktree .screeps.yml 查找：显式传 file 严格按入参不回退；本地存在优先本地；worktree 缺失时回退主仓库根目录。
+  {
+    let gitCalled = 0;
+    const mockGit = () => {
+      gitCalled += 1;
+      return '/repo/main/.git\n';
+    };
+
+    // 显式传参：即使不存在也绝不回退或调 git
+    assert.equal(resolveConfigFile('/explicit/missing.yml', {
+      repoRoot: '/repo/worktree',
+      existsSync: p => p === '/repo/main/.screeps.yml',
+      execFileSync: mockGit,
+    }), '/explicit/missing.yml');
+    assert.equal(gitCalled, 0);
+
+    // 本地存在：直接返回本地文件，不调 git
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: p => p === '/repo/worktree/.screeps.yml' || p === '/repo/main/.screeps.yml',
+      execFileSync: mockGit,
+    }), '/repo/worktree/.screeps.yml');
+    assert.equal(gitCalled, 0);
+
+    // worktree 本地缺失、主仓库存在：经 --git-common-dir 回退到主仓库根目录 .screeps.yml
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: p => p === '/repo/main/.screeps.yml',
+      execFileSync: mockGit,
+    }), '/repo/main/.screeps.yml');
+    assert.equal(gitCalled, 1);
+
+    // 非 git 目录（git 抛错）或主仓库也缺失：回落到本地路径不抛异常
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: () => false,
+      execFileSync: () => { throw new Error('not a git repo'); },
+    }), '/repo/worktree/.screeps.yml');
+    assert.equal(resolveConfigFile(undefined, {
+      repoRoot: '/repo/worktree',
+      existsSync: () => false,
+      execFileSync: mockGit,
+    }), '/repo/worktree/.screeps.yml');
+  }
+
+  // extractUserRooms / extractShardInfo 单一真源：多分片严禁串扰，单分片/私服准确回退，空结构优雅降级。
+  {
+    const pserverRoomsPayload = {
+      ok: 1,
+      rooms: ['W3N6', 'W2N4', 'W5N7', 'W7N8', 'W5N3'],
+      shards: {privSrv: ['W3N6', 'W2N4', 'W5N7', 'W7N8', 'W5N3']},
+    };
+    const pserverShardsPayload = {
+      ok: 1,
+      shards: [{cpuLimit: 0, lastTicks: [1500, 1550], name: null, rooms: 441, tick: 1524.4333}],
+    };
+
+    // 1) 多分片反例（singleShard = false）：shardX 未命中时严禁串入其他分片或顶层 rooms
+    assert.deepEqual(extractUserRooms({shards: {shard2: ['W1N1']}}, 'shardX', {singleShard: false}), []);
+    assert.deepEqual(extractUserRooms({rooms: ['W1N1'], shards: {shard2: ['W1N1']}}, 'shardX', {singleShard: false}), []);
+    assert.deepEqual(extractUserRooms({rooms: ['W1N1']}, 'shardX'), []);
+    assert.equal(extractShardInfo(pserverShardsPayload, 'shardX', {singleShard: false}), null);
+    assert.equal(extractShardInfo({shards: [{name: 'shard2', tick: 3000}]}, 'shardX', {singleShard: false}), null);
+
+    // 2) 私服单分片正例（singleShard = true）：精确命中优先，未命中回退顶层 rooms 或唯一 shards 键
+    assert.deepEqual(extractUserRooms(pserverRoomsPayload, 'shard0', {singleShard: true}), ['W3N6', 'W2N4', 'W5N7', 'W7N8', 'W5N3']);
+    assert.deepEqual(extractUserRooms({ok: 1, shards: {privSrv: ['W3N6']}}, 'shard0', {singleShard: true}), ['W3N6']);
+    assert.deepEqual(extractUserRooms({ok: 1, rooms: ['W9N9'], shards: {shard0: ['W1N1']}}, 'shard0', {singleShard: true}), ['W1N1']);
+    assert.equal(extractShardInfo(pserverShardsPayload, 'shard0', {singleShard: true}).tick, 1524.4333);
+    assert.equal(extractShardInfo({ok: 1, shards: [{name: 'privSrv', tick: 1600}]}, 'shard0', {singleShard: true}).tick, 1600);
+    // 单分片下如果 shards 含多个不匹配键，不盲目猜房间或分片
+    assert.deepEqual(extractUserRooms({ok: 1, shards: {a: ['W1N1'], b: ['W2N2']}}, 'shard0', {singleShard: true}), []);
+    assert.equal(extractShardInfo({ok: 1, shards: [{name: 'a', tick: 1000}, {name: 'b', tick: 2000}]}, 'shard0', {singleShard: true}), null);
+
+    // 3) 空数据与异常结构边界反例
+    for (const emptyPayload of [null, undefined, {ok: 1}, {ok: 1, rooms: [], shards: {}}, {ok: 1, shards: null}]) {
+      assert.deepEqual(extractUserRooms(emptyPayload, 'shard0', {singleShard: true}), []);
+      assert.equal(extractShardInfo(emptyPayload, 'shard0', {singleShard: true}), null);
+    }
+    assert.equal(extractShardInfo({ok: 1, shards: []}, 'shard0', {singleShard: true}), null);
+
+    // 4) readSummary 集成：pserver 单分片能读出房间与 shardInfo；main 多分片不串扰
+    const origContext = clientModule.context;
+    try {
+      clientModule.context = async () => ({
+        target: 'pserver',
+        config: {server: 'pserver', app: 'pserver', shards: ['shard0'], defaultShard: 'shard0', codeBranch: 'default'},
+        shard: 'shard0',
+        account: {_id: 'u-priv', username: 'PrivateBot', cpu: 100, gcl: 1000000},
+        api: {
+          gameTime: async () => ({ok: 1, time: 12345}),
+          userRooms: async () => pserverRoomsPayload,
+          gameShardsInfo: async () => pserverShardsPayload,
+          userCodeGet: async () => ({modules: {main: 'x'}}),
+        },
+      });
+      const pSummary = await readSummary({target: 'pserver'});
+      assert.deepEqual(pSummary.rooms, ['W3N6', 'W2N4', 'W5N7', 'W7N8', 'W5N3']);
+      assert.equal(pSummary.shardInfo.tick, 1524.4333);
+
+      clientModule.context = async () => ({
+        target: 'main',
+        config: {server: 'main', app: 'default', shards: ['shard0', 'shard1', 'shard2', 'shard3', 'shardX'], defaultShard: 'shard2', codeBranch: 'main'},
+        shard: 'shardX',
+        account: {_id: 'u-main', username: 'MainBot', cpu: 100, gcl: 1000000},
+        api: {
+          gameTime: async () => ({ok: 1, time: 99999}),
+          userRooms: async () => ({ok: 1, rooms: ['W1N1'], shards: {shard2: ['W1N1']}}),
+          gameShardsInfo: async () => ({ok: 1, shards: [{name: 'shard2', tick: 3200}]}),
+          userCodeGet: async () => ({modules: {main: 'x'}}),
+        },
+      });
+      const mSummary = await readSummary({target: 'main', shard: 'shardX'});
+      assert.deepEqual(mSummary.rooms, []);
+      assert.equal(mSummary.shardInfo, null);
+    } finally {
+      clientModule.context = origContext;
+    }
+  }
+
+  // sanitizeUrl：剥离 URL userinfo 中的明文凭据，不破坏普通 URL。
+  {
+    assert.equal(sanitizeUrl('http://alice:supersecret@192.168.1.10:21025/api'), 'http://192.168.1.10:21025/api');
+    assert.equal(sanitizeUrl('https://tokenOnly@screeps.com/'), 'https://screeps.com/');
+    assert.equal(sanitizeUrl('http://192.168.1.10:21025/'), 'http://192.168.1.10:21025/');
+    assert.equal(sanitizeUrl(null), null);
+  }
+
   console.log('客户端基础测试通过');
 })().catch(error => { console.error(error); process.exitCode = 1; });

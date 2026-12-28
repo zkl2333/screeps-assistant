@@ -75,7 +75,7 @@ node tools/backup/pull-code.js main ./dist --target main --account alt # 多账�
 
 ## 配置说明
 
-`.screeps.yml` 使用 [SS3 Unified Credentials File](https://github.com/screepers/screepers-standards/blob/master/SS3-Unified_Credentials_File.md) 格式，`--target` 选择其中的服务器块。内置目标 `main`、`ptr`、`season`、`pserver`；服务器块里可选的 `shards` / `defaultShard` / `codeBranch` 会覆盖内置默认值，内置之外的服务器块也能直接当目标。多账号挂在服务器块的 `accounts` 下，用 `--account` 选择。完整示例见 [`README.md`](./README.md)。
+`.screeps.yml` 使用 [SS3 Unified Credentials File](https://github.com/screepers/screepers-standards/blob/master/SS3-Unified_Credentials_File.md) 格式，`--target` 选择其中的服务器块。内置目标 `main`、`ptr`、`season`、`pserver`；服务器块里可选的 `shards` / `defaultShard` / `codeBranch` 会覆盖内置默认值，内置之外的服务器块也能直接当目标。多账号挂在服务器块的 `accounts` 下，用 `--account` 选择。在 git worktree 下未显式指定配置路径且本地缺少 `.screeps.yml` 时，会自动回退查找主工作树根目录的 `.screeps.yml`。完整示例见 [`README.md`](./README.md)。
 
 ```yaml
 servers:
@@ -103,6 +103,7 @@ Token 获取：https://screeps.com → 账户设置 → Auth Tokens → 生成�
 - 不要将 `.screeps.yml` 提交到 git（含 token）
 - Screeps API 有速率限制（120 req/min 全局），`screeps-api` 内置了重试逻辑
 - 官方服务器已于 2018 年废弃密码认证，必须使用 Auth Token；账号密码登录只适用于私服
+- macOS 局域网权限受限触发 `EHOSTUNREACH` / `ENETUNREACH` 时，客户端传输层（HTTP/HTTPS + WebSocket）会自动透明回退 `/usr/bin/nc`；仅对单分片目标（如 `pserver`）开启房间列表（顶层 `rooms` / 唯一分片别名）与 `gameShardsInfo`（单条 `name: null` 或别名）回退兼容，多分片目标严格按分片名匹配防串扰
 
 ## 代码发布边界
 

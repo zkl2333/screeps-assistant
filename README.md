@@ -58,6 +58,10 @@ servers:
 
 `.screeps.yml` 里内置目标之外的服务器块也能直接当 `--target` 用，分片按上面三个字段确定（都省略时为 `shard0`）。
 
+- **git worktree 自动查找配置**：未显式传入配置文件路径且当前 worktree 根目录没有 `.screeps.yml` 时，自动经 `git rev-parse --git-common-dir` 回退读取主工作树根目录的 `.screeps.yml`，无需在每个 worktree 重复复制凭据。
+- **macOS 局域网权限受限自动回退**：连接局域网私服触发 `EHOSTUNREACH` / `ENETUNREACH`（例如 macOS 本地网络权限拦截 Node 直连）时，HTTP/HTTPS 与 WebSocket 传输层会自动透明回退至系统 `/usr/bin/nc` 并按 `host:port` 缓存回退标记，正常网络直连零开销。
+- **私服（`pserver`）单分片/无分片兼容**：对单分片目标（`shards.length === 1`，如 `pserver` 或单分片自定义私服），`summary` / `rooms` / `stock` 会兼容私服 `userRooms` 的顶层 `rooms` 数组或唯一分片别名（如 `shards.privSrv`），`summary` 与 `overview --tick` 会兼容 `gameShardsInfo` 返回单条 `name: null` 或私服别名的时钟条目；多分片目标（如 `main`、`ptr`）保持严格按分片名匹配，绝不跨分片串扰。
+
 ### 多账号
 
 账号嵌套在所属服务器之下。服务器块自身的 `token` 是默认账号，其它账号挂在 `accounts` 子表里：

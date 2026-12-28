@@ -1,14 +1,18 @@
 'use strict';
 
+const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const {parse} = require('yaml');
 const {ScreepsConfigManager, ScreepsHttpClient} = require('screeps-api');
+const {patchLanCompat} = require('./lan-transport');
 
-const CONFIG_FILE = path.join(__dirname, '..', '..', '.screeps.yml');
-const AUTH_CACHE_FILE = path.join(__dirname, '..', '..', '.cache', 'auth-me.json');
+const REPO_ROOT = path.join(__dirname, '..', '..');
+const CONFIG_FILE = path.join(REPO_ROOT, '.screeps.yml');
+const AUTH_CACHE_FILE = path.join(REPO_ROOT, '.cache', 'auth-me.json');
 const AUTH_CACHE_TTL_MS = 5 * 60 * 1000;
 const memoryAuthCache = new Map();
+let cachedWorktreeConfig;
 
 const OFFICIAL_SHARDS = Object.freeze(['shard0', 'shard1', 'shard2', 'shard3', 'shardX']);
 
@@ -21,18 +25,67 @@ const TARGETS = Object.freeze({
   pserver: Object.freeze({server: 'pserver', app: 'pserver', shards: Object.freeze(['shard0']), defaultShard: 'shard0', codeBranch: 'default'}),
 });
 
+/**
+ * 解析 .screeps.yml 路径：
+ * - 显式传入 `file` 时严格按入参校验，不做 worktree 回退（保证单测与显式路径语义一致）；
+ * - 省略 `file` 时优先读当前仓库根目录的 `.screeps.yml`，若不存在（如在 git worktree 中运行），
+ *   通过 `git rev-parse --path-format=absolute --git-common-dir` 回退查找主仓库根目录下的 `.screeps.yml`。
+ */
+function resolveConfigFile(file, options = {}) {
+  if (file !== undefined) return file;
+
+  const useDefaults = !options.repoRoot && !options.existsSync && !options.execFileSync;
+  const repoRoot = options.repoRoot || REPO_ROOT;
+  const existsSync = options.existsSync || fs.existsSync;
+  const execFileSyncImpl = options.execFileSync || execFileSync;
+  const localFile = path.join(repoRoot, '.screeps.yml');
+
+  if (existsSync(localFile)) return localFile;
+  if (useDefaults && cachedWorktreeConfig !== undefined) {
+    if (cachedWorktreeConfig === null) return localFile;
+    if (existsSync(cachedWorktreeConfig)) return cachedWorktreeConfig;
+  }
+
+  let commonGitDir;
+  try {
+    commonGitDir = execFileSyncImpl('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      windowsHide: true,
+    }).trim();
+  } catch {
+    if (useDefaults) cachedWorktreeConfig = null;
+    return localFile;
+  }
+
+  if (commonGitDir) {
+    const mainFile = path.resolve(commonGitDir, '..', '.screeps.yml');
+    if (mainFile !== localFile && existsSync(mainFile)) {
+      if (useDefaults) cachedWorktreeConfig = mainFile;
+      return mainFile;
+    }
+  }
+
+  if (useDefaults) cachedWorktreeConfig = null;
+  return localFile;
+}
+
 /** 读取并解析本地 .screeps.yml；不存在时报错提示。 */
-function loadRawConfig(file = CONFIG_FILE) {
-  if (!fs.existsSync(file)) throw new Error(`找不到配置文件：${file}`);
-  const parsed = parse(fs.readFileSync(file, 'utf8'));
-  if (!parsed || !parsed.servers) throw new Error(`配置缺少 servers 对象：${file}`);
+function loadRawConfig(file) {
+  const configFile = resolveConfigFile(file);
+  if (!fs.existsSync(configFile)) throw new Error(`找不到配置文件：${configFile}`);
+  const parsed = parse(fs.readFileSync(configFile, 'utf8'));
+  if (!parsed || !parsed.servers) throw new Error(`配置缺少 servers 对象：${configFile}`);
   return parsed;
 }
 
 /** 配置文件不存在时返回 null，内置目标照常解析，缺凭据的报错留给连接阶段。 */
-function readServerBlocks(file = CONFIG_FILE) {
-  if (!fs.existsSync(file)) return null;
-  return loadRawConfig(file).servers;
+function readServerBlocks(file) {
+  const configFile = resolveConfigFile(file);
+  if (!fs.existsSync(configFile)) return null;
+  return loadRawConfig(configFile).servers;
 }
 
 function mergeTargetConfig(target, builtin, block = {}) {
@@ -57,7 +110,7 @@ function mergeTargetConfig(target, builtin, block = {}) {
 }
 
 /** 目标 = 内置默认值 + .screeps.yml 同名服务器块的覆盖；yml 里新增的服务器块也能直接当目标用。 */
-function targetConfig(target = 'main', file = CONFIG_FILE) {
+function targetConfig(target = 'main', file) {
   const builtin = TARGETS[target];
   const servers = readServerBlocks(file);
   const block = servers?.[builtin?.server || target];
@@ -68,7 +121,7 @@ function targetConfig(target = 'main', file = CONFIG_FILE) {
   return mergeTargetConfig(target, builtin, block || {});
 }
 
-function resolveTarget({target = 'main', shard} = {}, file = CONFIG_FILE) {
+function resolveTarget({target = 'main', shard} = {}, file) {
   const config = targetConfig(target, file);
   const resolvedShard = shard || config.defaultShard;
   if (!config.shards.includes(resolvedShard)) throw new Error(`${target} 不支持分片 ${resolvedShard}。可选：${config.shards.join(', ')}`);
@@ -76,7 +129,7 @@ function resolveTarget({target = 'main', shard} = {}, file = CONFIG_FILE) {
 }
 
 /** 解析单个或多个分片：支持 `allShards: true`、`shard: 'all'` 或逗号分隔 `shard2,shard3,shardX`。 */
-function resolveShards({target = 'main', shard, allShards} = {}, file = CONFIG_FILE) {
+function resolveShards({target = 'main', shard, allShards} = {}, file) {
   const config = targetConfig(target, file);
   if (allShards || shard === 'all') {
     return {target, config, shards: [...config.shards]};
@@ -109,7 +162,7 @@ function resolveShards({target = 'main', shard, allShards} = {}, file = CONFIG_F
  *
  * account 省略 → 用服务器块自身的 token；给出 → 用 accounts[account].token。
  */
-function resolveServerConfig(target, account, file = CONFIG_FILE) {
+function resolveServerConfig(target, account, file) {
   const parsed = loadRawConfig(file);
   const config = targetConfig(target, file);
   const serverName = config.server;
@@ -157,13 +210,73 @@ function patchSeasonHistory(api) {
   return api;
 }
 
+/** 剥离 URL 中的 userinfo（用户名/密码/内嵌凭据），避免在错误消息或诊断输出中泄露。 */
+function sanitizeUrl(rawUrl) {
+  if (rawUrl == null || rawUrl === '') return rawUrl ?? null;
+  const text = String(rawUrl);
+  try {
+    const parsed = new URL(text);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString();
+    }
+    return text;
+  } catch {
+    return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/i, '$1***@');
+  }
+}
+
+/**
+ * 从 api.userRooms 回包提取目标分片的己方房间列表（单一真源）：
+ * - 优先精确匹配 `response.shards[shard]`；
+ * - 仅当 `singleShard === true`（单分片目标如 pserver / season / 单分片自定义私服）时允许回退：
+ *   依次兼容顶层 `response.rooms` 数组，以及 `response.shards` 仅含单个键且值为数组的私服别名形态（如 `privSrv`）；
+ * - 多分片目标（`singleShard === false`）严禁回退，避免空分片串入其他分片房间。
+ */
+function extractUserRooms(response, shard, {singleShard = false} = {}) {
+  const shards = response?.shards;
+  if (shards && typeof shards === 'object' && !Array.isArray(shards) && Object.hasOwn(shards, shard) && Array.isArray(shards[shard])) {
+    return shards[shard];
+  }
+  if (!singleShard) return [];
+  if (Array.isArray(response?.rooms)) return response.rooms;
+  if (shards && typeof shards === 'object' && !Array.isArray(shards)) {
+    const keys = Object.keys(shards);
+    if (keys.length === 1 && Array.isArray(shards[keys[0]])) {
+      return shards[keys[0]];
+    }
+  }
+  return [];
+}
+
+/**
+ * 从 api.gameShardsInfo 回包提取目标分片信息（单一真源）：
+ * - 优先精确匹配 `item.name === shard`；
+ * - 仅当 `singleShard === true` 且仅返回 1 个分片条目（如私服 `name: null` 或单分片别名 `privSrv`）时回退该唯一条目；
+ * - 多分片目标严禁回退，未命中直接返回 null。
+ */
+function extractShardInfo(shardsResponse, shard, {singleShard = false} = {}) {
+  const list = Array.isArray(shardsResponse?.shards) ? shardsResponse.shards : [];
+  const exact = list.find(item => item?.name === shard);
+  if (exact) return exact;
+  if (singleShard && list.length === 1) {
+    const only = list[0];
+    if (only && typeof only === 'object' && (only.name == null || typeof only.name === 'string')) {
+      return only;
+    }
+  }
+  return null;
+}
+
 async function openClient(target = 'main', account) {
   const config = resolveServerConfig(target, account);
   const api = new ScreepsHttpClient(config);
+  patchLanCompat(api);
   patchSeasonHistory(api);
   // 私服账密配置：构造函数不会自动登录，显式走一遍 signin 换取会话 token。
   if (!config.server.token && config.server.email && config.server.password) {
-    await api.auth(new Error(`无法登录 ${config.server.url}，请检查 email/password 配置`));
+    await api.auth(new Error(`无法登录 ${sanitizeUrl(config.server.url)}，请检查 email/password 配置`));
   }
   return api;
 }
@@ -412,11 +525,43 @@ function objectSummary(objects, userId, {users = {}, gameTime} = {}) {
 }
 
 async function readSummary(options = {}) {
-  const {target, config, shard, api, account} = await context({...options, freshAccount: true});
+  const {target, config, shard, api, account} = await clientExports.context({...options, freshAccount: true});
   // 代码分支可用命令表里的 branch 覆盖（查小号的 default 分支时用）；codeBranch 是旧调用方的写法，一并认。
   const codeBranch = options.branch || options.codeBranch || config.codeBranch;
+  const singleShard = config?.shards?.length === 1;
   const [time, rooms, shards, code] = await Promise.all([api.gameTime(shard), api.userRooms(account._id, shard), api.gameShardsInfo(), api.userCodeGet(codeBranch)]);
-  return {target, server: config.server, app: config.app, shard, codeBranch, account: accountSummary(account), gameTime: time?.time, rooms: rooms?.shards?.[shard] || [], shardInfo: shards?.shards?.find(item => item.name === shard) || null, codeModules: Object.keys(code?.modules || {})};
+  return {
+    target,
+    server: config.server,
+    app: config.app,
+    shard,
+    codeBranch,
+    account: accountSummary(account),
+    gameTime: time?.time,
+    rooms: extractUserRooms(rooms, shard, {singleShard}),
+    shardInfo: extractShardInfo(shards, shard, {singleShard}),
+    codeModules: Object.keys(code?.modules || {}),
+  };
 }
 
-module.exports = {TARGETS, accountSummary, context, gclProgress, objectSummary, openClient, patchSeasonHistory, readSummary, resolveServerConfig, resolveShards, resolveTarget, targetConfig};
+const clientExports = {
+  TARGETS,
+  accountSummary,
+  context,
+  extractShardInfo,
+  extractUserRooms,
+  gclProgress,
+  objectSummary,
+  openClient,
+  patchLanCompat,
+  patchSeasonHistory,
+  readSummary,
+  resolveConfigFile,
+  resolveServerConfig,
+  resolveShards,
+  resolveTarget,
+  sanitizeUrl,
+  targetConfig,
+};
+
+module.exports = clientExports;
